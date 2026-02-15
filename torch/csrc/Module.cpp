@@ -79,6 +79,7 @@
 #include <torch/csrc/fx/node.h>
 #include <torch/csrc/inductor/aoti_package/pybind.h>
 #include <torch/csrc/inductor/aoti_runner/pybind.h>
+#include <torch/csrc/inductor/scheduler_pybind.h>
 #include <torch/csrc/instruction_counter/Module.h>
 #include <torch/csrc/jit/python/init.h>
 #include <torch/csrc/jit/python/python_ir.h>
@@ -2297,6 +2298,7 @@ PyObject* initModule() {
   torch::_export::initExportBindings(module);
   torch::inductor::initAOTIRunnerBindings(module);
   torch::inductor::initAOTIPackageBindings(module);
+  torch::inductor::initSchedulerGraphBindings(module);
 #ifdef USE_ITT
   torch::profiler::initIttBindings(module);
 #endif

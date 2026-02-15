@@ -953,6 +953,8 @@ libtorch_python_core_sources = [
     "torch/csrc/export/example_upgraders.cpp",
     "torch/csrc/inductor/aoti_package/pybind.cpp",
     "torch/csrc/inductor/aoti_runner/pybind.cpp",
+    "torch/csrc/inductor/scheduler_graph.cpp",
+    "torch/csrc/inductor/scheduler_pybind.cpp",
     "torch/csrc/inductor/aoti_eager/kernel_holder.cpp",
     "torch/csrc/inductor/aoti_eager/kernel_meta_info.cpp",
     "torch/csrc/inductor/resize_storage_bytes.cpp",

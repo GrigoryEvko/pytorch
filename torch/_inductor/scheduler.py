@@ -87,6 +87,10 @@ from .utils import (
 )
 from .virtualized import V
 
+try:
+    from torch._C._inductor_scheduler import AncestorIndex as _CppAncestorIndex
+except (ImportError, AttributeError):
+    _CppAncestorIndex = None
 
 log = logging.getLogger(__name__)
 fusion_log = torch._logging.getArtifactLogger(__name__, "fusion")
@@ -3735,11 +3739,6 @@ class Scheduler:
         Populate each node.ancestors
         """
         # note self.nodes is topologically sorted
-        #
-        # Use Python big-integer bitsets for the transitive closure.
-        # Each node gets an integer ID; its ancestor set is a single int
-        # where bit k is set iff node k is an ancestor. Bitwise OR is
-        # O(n/64) -- much faster than set-of-str union for large graphs.
         id_to_name: list[str] = []
         name_to_id: dict[str, int] = {}
         for i, node in enumerate(self.nodes):
@@ -3748,27 +3747,49 @@ class Scheduler:
             id_to_name.append(name)
 
         n = len(self.nodes)
-        ancestors_bits: list[int] = [0] * n
 
+        # Build adjacency list: deps[i] = list of direct dependency IDs
+        deps: list[list[int]] = [[] for _ in range(n)]
         for i, node in enumerate(self.nodes):
-            bits = 0
             for dep in node.unmet_dependencies:
                 dep_node_name = self.name_to_buf[dep.name].defining_op_name()
                 dep_id = name_to_id[dep_node_name]
-                bits |= (1 << dep_id) | ancestors_bits[dep_id]
-            ancestors_bits[i] = bits
+                deps[i].append(dep_id)
 
-        # Materialize set[str] from the bigint bitmasks
-        for i, node in enumerate(self.nodes):
-            bits = ancestors_bits[i]
-            names: set[str] = set()
-            b = bits
-            while b:
-                lsb = b & (-b)
-                idx = lsb.bit_length() - 1
-                names.add(id_to_name[idx])
-                b ^= lsb
-            node.ancestors = names
+        if _CppAncestorIndex is not None:
+            # C++ fast path: O(n/64) SIMD bitset transitive closure
+            ancestor_index = _CppAncestorIndex(n)
+            ancestor_index.build(deps)
+
+            for i, node in enumerate(self.nodes):
+                indices = ancestor_index.get_ancestors(i)
+                node.ancestors = {id_to_name[idx] for idx in indices}
+
+            self._ancestor_index = ancestor_index
+        else:
+            # Python fallback: big-integer bitset transitive closure
+            ancestors_bits: list[int] = [0] * n
+            for i in range(n):
+                bits = 0
+                for dep_id in deps[i]:
+                    bits |= (1 << dep_id) | ancestors_bits[dep_id]
+                ancestors_bits[i] = bits
+
+            for i, node in enumerate(self.nodes):
+                bits = ancestors_bits[i]
+                names: set[str] = set()
+                b = bits
+                while b:
+                    lsb = b & (-b)
+                    idx = lsb.bit_length() - 1
+                    names.add(id_to_name[idx])
+                    b ^= lsb
+                node.ancestors = names
+
+            self._ancestor_index = None
+
+        self._node_name_to_id = name_to_id
+        self._node_id_to_name = id_to_name
 
         for order, node in enumerate(self.nodes):
             node.min_order = order
@@ -5155,6 +5176,21 @@ class Scheduler:
         Finds whether there's a path from node1 to node2 (or vice-versa)
         caused indirectly by other fusions.
         """
+        # C++ fast path: delegate to AncestorIndex.would_create_cycle when
+        # the C++ ancestor index is available and all op names resolve to IDs.
+        # The C++ path uses dense bitset DFS which is significantly faster for
+        # large graphs with many fused intermediate nodes.
+        ancestor_index = getattr(self, "_ancestor_index", None)
+        if ancestor_index is not None:
+            result = self._will_fusion_create_cycle_cpp(
+                node1, node2, ancestor_index
+            )
+            if result is not None:
+                if result:
+                    WhyNoFuse(node1, node2)("will create cycle")
+                return result
+
+        # Python fallback
         visited: set[FusedSchedulerNode] = set()
         merged_min = min(node1.min_order, node2.min_order)
 
@@ -5185,6 +5221,123 @@ class Scheduler:
         if cycle:
             WhyNoFuse(node1, node2)("will create cycle")
         return cycle
+
+    def _will_fusion_create_cycle_cpp(
+        self,
+        node1: BaseSchedulerNode,
+        node2: BaseSchedulerNode,
+        ancestor_index: object,
+    ) -> Optional[bool]:
+        """
+        C++ fast path for cycle detection via AncestorIndex.would_create_cycle.
+
+        Returns True/False for the cycle result, or None if the C++ path
+        cannot handle this case (falls back to Python).
+        """
+        try:
+            from torch._C._inductor_scheduler import DynBitset as _CppDynBitset
+        except (ImportError, AttributeError):
+            return None
+
+        name_to_id = self._node_name_to_id
+        n = ancestor_index.size()  # type: ignore[union-attr]
+
+        # Build ops bitsets for node1 and node2
+        ops_a = _CppDynBitset(n)
+        ops_b = _CppDynBitset(n)
+
+        for name in node1.get_operation_names():
+            nid = name_to_id.get(name)
+            if nid is None:
+                return None
+            ops_a.set(nid)
+
+        for name in node2.get_operation_names():
+            nid = name_to_id.get(name)
+            if nid is None:
+                return None
+            ops_b.set(nid)
+
+        # Build ancestor bitsets
+        ancestors_a = _CppDynBitset(n)
+        for name in node1.ancestors:
+            nid = name_to_id.get(name)
+            if nid is None:
+                return None
+            ancestors_a.set(nid)
+
+        ancestors_b = _CppDynBitset(n)
+        for name in node2.ancestors:
+            nid = name_to_id.get(name)
+            if nid is None:
+                return None
+            ancestors_b.set(nid)
+
+        # Collect all distinct FusedSchedulerNodes currently in the graph.
+        # Use identity (id()) to deduplicate since name_to_fused_node maps
+        # every constituent op name to the same FusedSchedulerNode object.
+        fused_node_map: dict[int, FusedSchedulerNode] = {}
+        for fnode in self.name_to_fused_node.values():
+            if isinstance(fnode, FusedSchedulerNode):
+                fused_node_map[id(fnode)] = fnode
+
+        fused_nodes_list = list(fused_node_map.values())
+        n_fused = len(fused_nodes_list)
+
+        if n_fused == 0:
+            # No fused nodes exist, so no indirect cycle is possible.
+            # This is the common case in early fusion rounds.
+            return False
+
+        # Build per-fused-node data structures
+        fused_ops: list[object] = []
+        fused_ancestors: list[object] = []
+        fused_max_orders: list[int] = []
+        # Map FusedSchedulerNode id() -> fused index
+        fnode_id_to_fused_idx: dict[int, int] = {}
+
+        for fidx, fnode in enumerate(fused_nodes_list):
+            fnode_id_to_fused_idx[id(fnode)] = fidx
+
+            f_ops = _CppDynBitset(n)
+            for name in fnode.get_operation_names():
+                nid = name_to_id.get(name)
+                if nid is None:
+                    return None
+                f_ops.set(nid)
+            fused_ops.append(f_ops)
+
+            f_anc = _CppDynBitset(n)
+            for name in fnode.ancestors:
+                nid = name_to_id.get(name)
+                if nid is None:
+                    return None
+                f_anc.set(nid)
+            fused_ancestors.append(f_anc)
+
+            fused_max_orders.append(fnode.max_order)
+
+        # Build op_to_fused: maps each op ID to its fused node index (-1 if not fused)
+        op_to_fused: list[int] = [-1] * n
+        for fnode_pyid, fidx in fnode_id_to_fused_idx.items():
+            fnode = fused_node_map[fnode_pyid]
+            for name in fnode.get_operation_names():
+                nid = name_to_id.get(name)
+                if nid is not None:
+                    op_to_fused[nid] = fidx
+
+        return ancestor_index.would_create_cycle(  # type: ignore[union-attr]
+            ops_a,
+            ops_b,
+            ancestors_a,
+            ancestors_b,
+            node1.min_order,
+            node2.min_order,
+            fused_ops,
+            fused_ancestors,
+            fused_max_orders,
+            op_to_fused,
+        )
 
     def can_fusion_increase_peak_memory(
         self,
