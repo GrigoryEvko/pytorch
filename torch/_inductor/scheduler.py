@@ -4412,6 +4412,14 @@ class Scheduler:
         # permanent when the fusion is actually performed.
         self._apply_loop_reorder_for_fusion(node1, node2)
 
+        # Apply the dimension expansion that was speculatively evaluated
+        # during can_fuse. Same commit-point pattern as loop reordering.
+        self._apply_expand_for_fusion(node1, node2)
+
+        # Apply the index inversion that was speculatively evaluated during
+        # can_fuse. Same commit-point pattern as loop reordering.
+        self._apply_index_inversion_for_fusion(node1, node2)
+
         device = node1.get_device()
         assert node2.get_device() == device
         node3 = self.get_backend(device).fuse(node1, node2)
@@ -5044,52 +5052,44 @@ class Scheduler:
 
         return str(reasons)
 
-    def shared_data_after_inverting_indexing(
-        self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
-    ) -> int:
-        """
-        Attempts to enable fusion between two nodes by inverting indexing patterns.
+    @staticmethod
+    def _compute_index_inversion(
+        node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> Optional[tuple[str, str, sympy.Expr]]:
+        """Determine whether index inversion is applicable and compute the formula.
 
-        This optimization targets cases where node1 has a contiguous write and
-        node2 has a contiguous write but discontiguous read. By inverting the
-        indexing in node2's read and write operations, we can make them compatible
-        with node1 for potential fusion.
-
-        Args:
-            node1: First scheduler node (source)
-            node2: Second scheduler node (target for inversion)
+        Pure computation with no side effects.
 
         Returns:
-            int: Fusion score if successful, 0 if optimization not applicable
+            A tuple (read_expr_index, write_expr_index, inverse_formula) if
+            inversion is possible, otherwise None.
         """
-
         if not config.loop_index_inversion_in_fusion:
-            return -1
+            return None
 
         if any(n.is_cpu() for n in [node1, node2]):
-            return -1
+            return None
 
-        # Check for shared buffers between nodes
         node1_buffer_names = node1.read_writes.buffer_names()
         node2_buffer_names = node2.read_writes.buffer_names()
         common_buffer_names = node1_buffer_names & node2_buffer_names
 
         if not common_buffer_names:
-            return -1
+            return None
 
         # only invert if node1 is single unmet dep
         node2_unmet_dependencies = OrderedSet(
             dep.name for dep in node2.unmet_dependencies
         )
         if node2_unmet_dependencies - node1_buffer_names:
-            return -1
+            return None
 
         if len(node2_unmet_dependencies) > 1:
-            return -1
+            return None
 
         # Currently only handle single read/write operations
         if len(node2.read_writes.reads) > 1 or len(node2.read_writes.writes) > 1:
-            return -1
+            return None
 
         node2_read = next(iter(node2.read_writes.reads))
         node2_write = next(iter(node2.read_writes.writes))
@@ -5097,16 +5097,16 @@ class Scheduler:
         if not isinstance(node2_read, MemoryDep) or not isinstance(
             node2_write, MemoryDep
         ):
-            return -1
+            return None
 
         node1_writes = {dep.name: dep for dep in node1.read_writes.writes}
         if node2_read.name not in node1_writes:
-            return -1
+            return None
 
         node1_write = node1_writes[node2_read.name]
 
         if not isinstance(node1_write, MemoryDep):
-            return -1
+            return None
 
         # We are checking for compatibility with the normalized node1 write
         # then modifying node2 reads/writes. since the node1 write will be just used
@@ -5118,18 +5118,18 @@ class Scheduler:
             node1_write.index != node2_write.index
             and node1_write.size != node2_write.size
         ):
-            return -1
+            return None
 
         if node2_read.size != node2_write.size or len(node2_read.var_names) != 1:
-            return -1
+            return None
 
         # Verify we have exactly two indexing expressions (one read, one write)
         if len(node2._body.indexing_exprs) != 2:  # type: ignore[attr-defined]
-            return -1
+            return None
 
         # No subblocks allowed for this optimization
         if node2._body.subblocks:  # type: ignore[attr-defined]
-            return -1
+            return None
 
         assert (
             "index0" in node2._body.indexing_exprs  # type: ignore[attr-defined]
@@ -5139,7 +5139,7 @@ class Scheduler:
         # Extract and verify single read expression
         node2_read_exprs = OrderedSet(expr for expr in node2._body.get_read_exprs())  # type: ignore[attr-defined]
         if len(node2_read_exprs) != 1:
-            return -1
+            return None
 
         read_expr = next(iter(node2_read_exprs))
 
@@ -5156,7 +5156,7 @@ class Scheduler:
 
         index_vars = node2._body.vars[0]  # type: ignore[attr-defined]
         if len(index_vars) != 1:
-            return -1
+            return None
 
         simplified_terms = []
         for term in sympy.Add.make_args(read_expr):
@@ -5167,26 +5167,84 @@ class Scheduler:
 
         inverse_formula = generate_inverse_formula(simplified_read_expr, index_vars[0])
 
-        # formula is not invertible
         if inverse_formula is None:
-            return -1
+            return None
 
-        # === Apply Inversion ===
+        return (read_expr_index, write_expr_index, inverse_formula)
 
-        # Swap the indexing expressions using the inverse formula
+    @staticmethod
+    def _apply_index_inversion(
+        node2: BaseSchedulerNode,
+        read_expr_index: str,
+        write_expr_index: str,
+        inverse_formula: sympy.Expr,
+    ) -> None:
+        """Permanently apply index inversion to node2.
+
+        Mutates node2's indexing expressions and refreshes its dependencies.
+        """
         node2._body.indexing_exprs[read_expr_index] = node2._body.indexing_exprs[  # type: ignore[attr-defined]
             write_expr_index
         ]
         node2._body.indexing_exprs[write_expr_index] = inverse_formula  # type: ignore[attr-defined]
-
-        # Refresh dependencies and calculate fusion score
         node2.refresh_dependencies(True, False)  # type: ignore[attr-defined]
-        self.invalidate_score_fusion_memory_cache(node2)
-        score = self.score_fusion_memory(node1, node2)
-        assert isinstance(score, int)
 
-        fusion_log.info("Shared memory after inversion: %d", score)
-        return score
+    def shared_data_after_inverting_indexing(
+        self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> int:
+        """Speculatively compute score_fusion_memory with inverted indexing.
+
+        Temporarily applies the inversion to compute the score, then fully
+        restores node2's original state. No permanent side effects.
+        The actual inversion is deferred to _apply_index_inversion_for_fusion,
+        called from fuse_two_nodes after the fusion decision is final.
+        """
+        inversion = self._compute_index_inversion(node1, node2)
+        if inversion is None:
+            return -1
+
+        read_expr_index, write_expr_index, inverse_formula = inversion
+
+        # Save state that will be mutated
+        saved_indexing_exprs = dict(node2._body.indexing_exprs)  # type: ignore[attr-defined]
+        saved_rw = node2.read_writes
+        saved_unmet = node2.unmet_dependencies
+
+        try:
+            self._apply_index_inversion(
+                node2, read_expr_index, write_expr_index, inverse_formula
+            )
+            self.invalidate_score_fusion_memory_cache(node2)
+            score = self.score_fusion_memory(node1, node2)
+            assert isinstance(score, int)
+            fusion_log.info("Shared memory after inversion: %d", score)
+            return score
+        finally:
+            # Restore node2 to its original state
+            node2._body.indexing_exprs = saved_indexing_exprs  # type: ignore[attr-defined]
+            node2.read_writes = saved_rw
+            node2.unmet_dependencies = saved_unmet
+            node2.pointwise_read_writes.clear_cache(node2)  # type: ignore[attr-defined]
+            self.invalidate_score_fusion_memory_cache(node2)
+
+    def _apply_index_inversion_for_fusion(
+        self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> None:
+        """Recompute and permanently apply the index inversion before fusion.
+
+        Called from fuse_two_nodes after the fusion decision is final.
+        Mirrors the speculative logic in shared_data_after_inverting_indexing
+        but commits the mutation.
+        """
+        inversion = self._compute_index_inversion(node1, node2)
+        if inversion is None:
+            return
+
+        read_expr_index, write_expr_index, inverse_formula = inversion
+        self._apply_index_inversion(
+            node2, read_expr_index, write_expr_index, inverse_formula
+        )
+        self.invalidate_score_fusion_memory_cache(node2)
 
     def _speculative_reorder_score(
         self,
@@ -5333,6 +5391,59 @@ class Scheduler:
             node1.reorder_loops_by_dep_pair(lhs_dep, rhs_dep)
         elif not node2.is_reduction():
             node2.reorder_loops_by_dep_pair(rhs_dep, lhs_dep)
+
+    def _speculative_expand_score(
+        self,
+        smaller_node: SchedulerNode,
+        expand_dim: int,
+        expand_size: sympy.Expr,
+        node1: BaseSchedulerNode,
+        node2: BaseSchedulerNode,
+    ) -> int:
+        """Compute what score_fusion_memory would return if smaller_node were expanded.
+
+        Temporarily applies the dimension expansion to compute the score,
+        then fully restores the node's original state. No permanent side effects.
+        The real expansion is applied later in _apply_expand_for_fusion
+        only when the fusion is actually committed in fuse_two_nodes.
+        """
+        saved_body = smaller_node._body
+        saved_sizes = smaller_node._sizes
+        saved_rw = smaller_node.read_writes
+        saved_unmet = smaller_node.unmet_dependencies
+        saved_group = smaller_node.group
+        try:
+            smaller_node.expand_dimension_for_pointwise_node(expand_dim, expand_size)
+            self.invalidate_score_fusion_memory_cache(smaller_node)
+            score = self.score_fusion_memory(node1, node2)
+            assert isinstance(score, int)
+            return score
+        finally:
+            smaller_node._body = saved_body
+            smaller_node._sizes = saved_sizes
+            smaller_node.read_writes = saved_rw
+            smaller_node.unmet_dependencies = saved_unmet
+            smaller_node.group = saved_group
+            smaller_node.pointwise_read_writes.clear_cache(smaller_node)
+            self.invalidate_score_fusion_memory_cache(smaller_node)
+
+    def _apply_expand_for_fusion(
+        self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> None:
+        """Recompute and permanently apply the dimension expansion right before fusion.
+
+        This mirrors the logic of the expand_dimension_for_pointwise_nodes check
+        in can_fuse but actually commits the expansion (mutates the node).
+        Called from fuse_two_nodes after the fusion decision is final.
+        """
+        if not config.expand_dimension_for_pointwise_nodes:
+            return
+        expand_analysis = self.get_expand_dim_for_pointwise_nodes(node1, node2)
+        if expand_analysis is None:
+            return
+        expand_dim, smaller_node, expand_size = expand_analysis
+        smaller_node.expand_dimension_for_pointwise_node(expand_dim, expand_size)
+        self.invalidate_score_fusion_memory_cache(smaller_node)
 
     def shared_data_after_reordering_loop(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
@@ -5736,14 +5847,17 @@ class Scheduler:
             if new_shared_data_score >= 0:
                 shared_data_score = new_shared_data_score
 
+        # Compute score speculatively: temporarily apply the expansion,
+        # compute the fusion score, then fully restore the original state.
+        # The real expansion is applied later in _apply_expand_for_fusion
+        # only when the fusion is actually committed in fuse_two_nodes.
         if config.expand_dimension_for_pointwise_nodes and (
             expand_analysis := self.get_expand_dim_for_pointwise_nodes(node1, node2)
         ):
             (expand_dim, smaller_node, expand_size) = expand_analysis
-            smaller_node.expand_dimension_for_pointwise_node(expand_dim, expand_size)
-            self.invalidate_score_fusion_memory_cache(smaller_node)
-            shared_data_score = self.score_fusion_memory(node1, node2)
-            assert isinstance(shared_data_score, int)
+            shared_data_score = self._speculative_expand_score(
+                smaller_node, expand_dim, expand_size, node1, node2
+            )
 
         if (
             config.loop_index_inversion_in_fusion
