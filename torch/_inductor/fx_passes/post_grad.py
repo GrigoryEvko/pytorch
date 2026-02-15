@@ -193,8 +193,8 @@ def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
             if not is_same_dict(counters["inductor"], inductor_before_change):
                 trace_structured(
                     "artifact",
-                    metadata_fn=lambda: {
-                        "name": f"{pattern_matcher_pass.pass_name}_post_grad",
+                    metadata_fn=lambda p=pattern_matcher_pass: {
+                        "name": f"{p.pass_name}_post_grad",
                         "encoding": "string",
                     },
                     payload_fn=lambda: gm.print_readable(
