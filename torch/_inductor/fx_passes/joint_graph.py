@@ -283,8 +283,7 @@ class UniformValueConstantFolder(ConstantFolder):
                 [1],  # shape
                 0,  # value
                 dtype=tensor_val.dtype,
-                device=tensor_val.device,
-                pin_memory=False,
+                device="cpu",
             )
             self.add_node_replacement(op, t)
 
@@ -305,6 +304,22 @@ class UniformValueConstantFolder(ConstantFolder):
                 env[n] = n.meta["val"]
             else:
                 env[n] = self.unknown_value
+
+    def run_node(self, node):
+        # Fast path: skip pytree traversal for call_function nodes where every
+        # input node is already unknown_value. For joint fwd+bwd graphs 80-90%
+        # of nodes hit this, avoiding fetch_args_kwargs_from_env entirely.
+        if node.op == "call_function":
+            input_nodes = node._input_nodes
+            if input_nodes:
+                all_unknown = True
+                for n in input_nodes:
+                    if self.env[n] is not self.unknown_value:
+                        all_unknown = False
+                        break
+                if all_unknown:
+                    return self.unknown_value
+        return super().run_node(node)
 
     def _deduce_value(self, node: torch.fx.Node):
         # deduce value for full-like nodes
