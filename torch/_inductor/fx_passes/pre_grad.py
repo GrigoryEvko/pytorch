@@ -159,7 +159,7 @@ def use_triton_lce_replace_normal_LCE_helper(gm, shape_prop):
 
 
 def use_triton_lce_replace_normal_LCE(graph):
-    return use_triton_lce_replace_simple_LCE_helper(graph.owning_module, shape_prop)
+    return use_triton_lce_replace_normal_LCE_helper(graph.owning_module, shape_prop)
 
 
 def use_matmul_lce_replace_normal_LCE(graph):
@@ -211,7 +211,7 @@ def _run_pre_dispatch_passes(
         relu_nan_to_num,
         fuse_chunk_reshape_concat_pass,
         group_batch_fusion_passes,
-        normalize_node_kwargs_pass,
+        normalize_node_kwargs_pass,  # re-normalize after group_batch_fusion
         fuse_chunk_squeeze_cat_pass,
         merge_concats_pass,
         fuse_split_linear_add_pass,
@@ -261,17 +261,18 @@ def _run_pre_dispatch_passes(
             f"[Pre grad(predispatch IR)] Apply {pass_name} pass",
         )
 
-    for p in full_pass_list:
-        pass_name, pass_func = _get_pass_name_func(p)
-        if pass_name is None or pass_func is None:
-            continue
-        if pass_name in add_passes_list:
-            pass_execution_and_save(
-                pass_func,
-                gm,
-                example_inputs,
-                f"[Pre grad(predispatch IR)] Apply {pass_name} pass",
-            )
+    if add_passes_list:
+        for p in full_pass_list:
+            pass_name, pass_func = _get_pass_name_func(p)
+            if pass_name is None or pass_func is None:
+                continue
+            if pass_name in add_passes_list:
+                pass_execution_and_save(
+                    pass_func,
+                    gm,
+                    example_inputs,
+                    f"[Pre grad(predispatch IR)] Apply {pass_name} pass",
+                )
 
     if "remove_noop" not in remove_passes_list:
         # Remove noops at the end, which may be generated other passes.
@@ -338,8 +339,8 @@ def pre_grad_passes(
                 if not is_same_dict(counters["inductor"], inductor_before_change):
                     trace_structured(
                         "artifact",
-                        metadata_fn=lambda: {
-                            "name": f"{pattern_matcher_pass.pass_name}_pre_grad",
+                        metadata_fn=lambda p=pattern_matcher_pass: {
+                            "name": f"{p.pass_name}_pre_grad",
                             "encoding": "string",
                         },
                         payload_fn=lambda: gm.print_readable(
