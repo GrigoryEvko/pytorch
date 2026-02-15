@@ -5325,6 +5325,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             inductor_meta["coordinate_descent_check_all_directions"] = (
                 config.coordinate_descent_check_all_directions
             )
+            inductor_meta["coordinate_descent_max_iterations"] = (
+                config.coordinate_descent_max_iterations
+            )
+            inductor_meta["coordinate_descent_max_combinations"] = (
+                config.coordinate_descent_max_combinations
+            )
         return inductor_meta
 
     def codegen_kernel(self, name=None) -> str:
