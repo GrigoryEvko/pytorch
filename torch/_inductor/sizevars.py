@@ -36,6 +36,13 @@ from .virtualized import V
 
 log = logging.getLogger(__name__)
 
+# Module-level Wild constants for pattern matching (avoid per-call allocation)
+_WILD_BASE = sympy.Wild("base", integer=True)
+_WILD_DIVISOR = sympy.Wild("divisor", integer=True)
+_WILD_MODULUS = sympy.Wild("modulus", integer=True)
+_WILD_MODULUS2 = sympy.Wild("modulus2", integer=True)
+_WILD_SCALE = sympy.Wild("scale", exclude=[0], integer=True)
+
 
 def statically_known_true(
     shape_env: ShapeEnv,
@@ -43,8 +50,12 @@ def statically_known_true(
     axioms: Optional[tuple[sympy.Expr]] = None,
     var_to_range: Optional[tuple[tuple[sympy.Symbol, ValueRanges[Any]]]] = None,
 ) -> bool:
-    if expr in (True, False):
-        return bool(expr)
+    if isinstance(expr, bool):
+        return expr
+    if expr is sympy.true:
+        return True
+    if expr is sympy.false:
+        return False
 
     try:
         simplified = shape_env._maybe_evaluate_static(
@@ -101,6 +112,12 @@ class SizeVarAllocator:
         self._simplify_loops = self.make_simplify_loops_cache()
 
     def simplify(self, expr: Expr):
+        if isinstance(expr, (int, sympy.Integer)):
+            return expr
+        if isinstance(expr, sympy.Symbol):
+            return self.replacements.get(expr, expr)
+        if not expr.free_symbols & self.replacements.keys():
+            return expr
         return sympy.expand(expr).xreplace(self.replacements)
 
     def make_simplify_with_ranges_cache(self) -> Callable[[Expr, VarRanges], Expr]:
@@ -225,11 +242,7 @@ class SizeVarAllocator:
 
         if expr.has(ModularIndexing):
             expr = expr.replace(
-                ModularIndexing(
-                    sympy.Wild("base", integer=True),
-                    sympy.Wild("divisor", integer=True),
-                    sympy.Wild("modulus", integer=True),
-                ),
+                ModularIndexing(_WILD_BASE, _WILD_DIVISOR, _WILD_MODULUS),
                 visit_modular_indexing,
             )
 
@@ -343,6 +356,10 @@ class SizeVarAllocator:
         """
         Returns a bool indicating if it is sound to optimize as if left and right are equal.
         """
+        if isinstance(left, (int, sympy.Integer)) and isinstance(
+            right, (int, sympy.Integer)
+        ):
+            return int(left) == int(right)
         return self.statically_known_true(sympy.Eq(left, right))  # type: ignore[arg-type]
 
     def statically_known_list_equals(
@@ -359,29 +376,41 @@ class SizeVarAllocator:
         """
         Returns a bool indicating if it is sound to optimize as if left is less than or equal to right.
         """
-        expr = left <= right
-        return self.statically_known_true(expr)
+        if isinstance(left, (int, sympy.Integer)) and isinstance(
+            right, (int, sympy.Integer)
+        ):
+            return int(left) <= int(right)
+        return self.statically_known_true(left <= right)
 
     def statically_known_geq(self, left: Expr, right: Union[Expr, int]) -> bool:
         """
         Returns a bool indicating if it is sound to optimize as if left is greater than or equal to right.
         """
-        expr = left >= right
-        return self.statically_known_true(expr)
+        if isinstance(left, (int, sympy.Integer)) and isinstance(
+            right, (int, sympy.Integer)
+        ):
+            return int(left) >= int(right)
+        return self.statically_known_true(left >= right)
 
     def statically_known_lt(self, left: Expr, right: Union[Expr, int]) -> bool:
         """
         Returns a bool indicating if it is sound to optimize as if left is less than right.
         """
-        expr = left < right
-        return self.statically_known_true(expr)
+        if isinstance(left, (int, sympy.Integer)) and isinstance(
+            right, (int, sympy.Integer)
+        ):
+            return int(left) < int(right)
+        return self.statically_known_true(left < right)
 
     def statically_known_gt(self, left: Expr, right: Union[Expr, int]) -> bool:
         """
         Returns a bool indicating if it is sound to optimize as if left is greater than right.
         """
-        expr = left > right
-        return self.statically_known_true(expr)
+        if isinstance(left, (int, sympy.Integer)) and isinstance(
+            right, (int, sympy.Integer)
+        ):
+            return int(left) > int(right)
+        return self.statically_known_true(left > right)
 
     def statically_known_multiple_of(
         self, numerator: Expr, denominator: Union[Expr, int]
@@ -389,6 +418,12 @@ class SizeVarAllocator:
         """
         Return a bool indicating if it is sound to optimize for the numerator being a multiple of the denominator.
         """
+        if isinstance(numerator, (int, sympy.Integer)) and isinstance(
+            denominator, (int, sympy.Integer)
+        ):
+            d = int(denominator)
+            return d != 0 and int(numerator) % d == 0
+
         # The reason we skip compute here is to avoid the cost of trying to eval this symbolically.
         # see https://github.com/sympy/sympy/issues/28200
 
@@ -570,8 +605,8 @@ class SizeVarAllocator:
         # in a heuristic nature.
         use_user_provided_hint_override: bool = False,
     ) -> Union[Expr, int]:
-        if isinstance(expr, int):
-            return expr
+        if isinstance(expr, (int, sympy.Integer)):
+            return int(expr)
         # Substitute all hints into expr, but leave unbacked symints alone
         expr = self.simplify(expr)
         if not isinstance(expr, Expr):
@@ -629,6 +664,9 @@ class SizeVarAllocator:
             raise TypeError(
                 "wrong API usage!, use size_hint from torch.fx.experimental.symbolic_shapes or pass sympy expressions instead"
             )
+
+        if isinstance(expr, (int, sympy.Integer)):
+            return int(expr)
 
         out = self.symbolic_hint(
             expr,
