@@ -1299,9 +1299,26 @@ class SIMDScheduling(BaseScheduling):
 
     kernel_type: type[Any] = SIMDKernel  # override in subclass
 
+    # Class-level dict cache for candidate_tilings, replacing the global
+    # lru_cache(32) that was wiped entirely by refresh_dependencies.
+    # Keyed by (id(node), numel, reduction_numel).
+    _candidate_tilings_cache: dict[tuple[int, Any, Any], list] = {}
+    _cache_generation: int = 0
+
     def __init__(self, scheduler):
         super().__init__(scheduler)
-        self._tiling_cache: dict[tuple[int, Any, Any], dict] = {}
+        # Per-instance cache for select_tiling results, keyed by
+        # (id(node), numel, reduction_numel).  Stores (generation, result)
+        # so entries auto-invalidate when candidate_tilings cache is cleared.
+        self._tiling_cache: dict[tuple[int, Any, Any], tuple[int, dict]] = {}
+
+    def clear_tiling_cache(self) -> None:
+        """Clear the per-instance select_tiling cache.
+
+        Call this at the start of each fusion round to discard stale entries
+        from previous rounds where nodes may have been fused or reordered.
+        """
+        self._tiling_cache.clear()
 
     def _cached_select_tiling(self, nodes, numel, reduction_numel=sympy.S.One):
         """Cache select_tiling results for single-node calls.
@@ -1313,15 +1330,26 @@ class SIMDScheduling(BaseScheduling):
         """
         if len(nodes) == 1:
             key = (id(nodes[0]), numel, reduction_numel)
-            if key not in self._tiling_cache:
-                self._tiling_cache[key] = self.select_tiling(
-                    nodes, numel, reduction_numel
-                )
-            return self._tiling_cache[key]
+            gen = SIMDScheduling._cache_generation
+            cached = self._tiling_cache.get(key)
+            if cached is not None and cached[0] == gen:
+                return cached[1]
+            result = self.select_tiling(nodes, numel, reduction_numel)
+            self._tiling_cache[key] = (gen, result)
+            return result
         return self.select_tiling(nodes, numel, reduction_numel)
 
+    _group_fn_cache: dict[tuple[tuple[sympy.Expr, ...], ...], tuple[sympy.Expr, ...]] = {}
+
     def group_fn(self, sizes):
-        return tuple(V.graph.sizevars.simplify(sympy_product(s)) for s in sizes)
+        # sizes is Sequence[Sequence[sympy.Expr]]; convert to hashable key
+        key = tuple(tuple(s) for s in sizes)
+        cached = SIMDScheduling._group_fn_cache.get(key)
+        if cached is not None:
+            return cached
+        result = tuple(V.graph.sizevars.simplify(sympy_product(s)) for s in sizes)
+        SIMDScheduling._group_fn_cache[key] = result
+        return result
 
     def can_fuse(self, node1, node2):
         """
@@ -1346,6 +1374,27 @@ class SIMDScheduling(BaseScheduling):
                 why("Split scan cannot fuse with reductions")
 
         if node1.is_reduction() and node2.is_reduction():
+            # Fast rejection: if concrete int hints differ, the SymPy
+            # Exprs definitely differ.  Also check the reversed pair to
+            # avoid skipping MixOrderReduction (which swaps numel/rnumel).
+            hint1 = node1._group_hint
+            hint2 = node2._group_hint
+            if (
+                hint1 is not None
+                and hint2 is not None
+                and -1 not in hint1
+                and -1 not in hint2
+                and hint1 != hint2
+                and (len(hint1) != 2 or hint1 != hint2[::-1])
+            ):
+                why(
+                    "numel/rnumel mismatch (reduce, hint fast-path) (%s, %s), (%s, %s)",
+                    numel1,
+                    numel2,
+                    rnumel1,
+                    rnumel2,
+                )
+                return False
             reduction_can_fuse = numel1 == numel2 and rnumel1 == rnumel2
             if not reduction_can_fuse:
                 from torch._inductor.scheduler import MixOrderReduction
@@ -1391,6 +1440,26 @@ class SIMDScheduling(BaseScheduling):
             return reduction_can_fuse
 
         if not node1.is_reduction() and not node2.is_reduction():
+            # Fast rejection for non-template pointwise pairs using
+            # cached integer hints instead of SymPy equality.
+            hint1 = node1._group_hint
+            hint2 = node2._group_hint
+            if (
+                hint1 is not None
+                and hint2 is not None
+                and -1 not in hint1
+                and -1 not in hint2
+                and hint1 != hint2
+                and not node2.is_template()
+            ):
+                why(
+                    "numel/rnumel mismatch (non-reduce, hint fast-path) (%s, %s), (%s, %s)",
+                    numel1,
+                    numel2,
+                    rnumel1,
+                    rnumel2,
+                )
+                return False
             if not (numel1 == numel2 and rnumel1 == rnumel2):
                 if not node2.is_template():
                     why(
@@ -1460,6 +1529,22 @@ class SIMDScheduling(BaseScheduling):
 
         if not node1.is_reduction() and node2.is_reduction():
             assert rnumel1 == 1 and rnumel2 != 1
+            # Fast rejection: if numel hints rule out both
+            # numel1 == numel2 * rnumel2 and numel1 == numel2, skip SymPy.
+            hint1 = node1._group_hint
+            hint2 = node2._group_hint
+            if (
+                hint1 is not None
+                and hint2 is not None
+                and -1 not in hint1
+                and -1 not in hint2
+                and len(hint1) >= 1
+                and len(hint2) >= 2
+                and hint1[0] != hint2[0] * hint2[1]
+                and hint1[0] != hint2[0]
+            ):
+                why("nodes numel incompatibility (hint fast-path)")
+                return False
             if numel1 == numel2 * rnumel2:
                 if not all(
                     SIMDKernel.is_compatible((numel2, rnumel2), n.get_ranges())
@@ -2486,8 +2571,17 @@ class SIMDScheduling(BaseScheduling):
         self.free_buffers_in_scheduler()
 
     @classmethod
-    @functools.lru_cache(32)
     def candidate_tilings(cls, node, numel, reduction_numel) -> list[CandidateTiling]:
+        key = (id(node), numel, reduction_numel)
+        cached = cls._candidate_tilings_cache.get(key)
+        if cached is not None:
+            return cached
+        result = cls._candidate_tilings_impl(node, numel, reduction_numel)
+        cls._candidate_tilings_cache[key] = result
+        return result
+
+    @classmethod
+    def _candidate_tilings_impl(cls, node, numel, reduction_numel) -> list[CandidateTiling]:
         is_pointwise = reduction_numel == 1
 
         def tile_ranges(is_pointwise: bool, ranges, rw) -> list[CandidateTiling]:
@@ -3234,6 +3328,27 @@ class SIMDScheduling(BaseScheduling):
 
     def define_kernel(self, src_code, node_schedule, kernel):
         raise NotImplementedError
+
+
+def _simd_scheduling_candidate_tilings_cache_clear() -> None:
+    """Clear candidate_tilings and invalidate all _tiling_cache entries.
+
+    Called from scheduler.refresh_dependencies via
+    SIMDScheduling.candidate_tilings.cache_clear().  Incrementing the
+    generation counter causes _cached_select_tiling to treat its existing
+    entries as stale without requiring access to each instance.
+    """
+    SIMDScheduling._candidate_tilings_cache.clear()
+    SIMDScheduling._group_fn_cache.clear()
+    SIMDScheduling._cache_generation += 1
+
+
+# Attach cache_clear so that the existing call-site in scheduler.py
+# (SIMDScheduling.candidate_tilings.cache_clear()) keeps working after
+# the lru_cache decorator was replaced with a per-node dict cache.
+SIMDScheduling.candidate_tilings.__func__.cache_clear = (  # type: ignore[attr-defined]
+    _simd_scheduling_candidate_tilings_cache_clear
+)
 
 
 @dataclasses.dataclass(frozen=True)
