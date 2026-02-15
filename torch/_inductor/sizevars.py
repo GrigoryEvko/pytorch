@@ -23,6 +23,7 @@ from torch.utils._sympy.symbol import symbol_is_type, SymT
 from torch.utils._sympy.value_ranges import bound_sympy, IntInfinity, ValueRanges
 
 from . import config
+from ._expr_fast import fast_xreplace
 from .runtime.runtime_utils import is_power_of_2
 from .utils import (
     has_free_symbols,
@@ -118,7 +119,7 @@ class SizeVarAllocator:
             return self.replacements.get(expr, expr)
         if not expr.free_symbols & self.replacements.keys():
             return expr
-        return sympy.expand(expr).xreplace(self.replacements)
+        return fast_xreplace(expr, self.replacements)
 
     def make_simplify_with_ranges_cache(self) -> Callable[[Expr, VarRanges], Expr]:
         """
@@ -211,6 +212,8 @@ class SizeVarAllocator:
 
         def remove_zero_terms(base, divisor):
             """Symbols smaller than the divisor are zero"""
+            if isinstance(base, (int, sympy.Integer)):
+                return base
             if not statically_known(base >= 0):
                 return base
 
