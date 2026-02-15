@@ -1102,7 +1102,7 @@ class BaseSchedulerNode:
         buf_byte_accesses: dict[str, int] = {}
 
         for buf_name in reads | writes:
-            buf_accessed_elems = sum(node_numel for dep in buf_accesses[buf_name])
+            buf_accessed_elems = node_numel * len(buf_accesses[buf_name])
             buf: Union[ir.Buffer, ir.TensorBox, ir.TorchBindObject]
             if buf_name in V.graph.name_to_buffer:
                 buf = V.graph.name_to_buffer[buf_name]
@@ -2413,6 +2413,10 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
             for name in other_node.get_operation_names():
                 self.name_to_node[name] = other_node
 
+            for node in snodes:
+                for read in node.read_writes.reads:
+                    self.read_to_node[read.name] = node
+
             self.outputs_by_name: dict[str, SchedulerBuffer] = {
                 k: v for snode in self.snodes for k, v in snode.outputs_by_name.items()
             }
@@ -2764,6 +2768,8 @@ def _estimate_fused_epilogue_runtime(node1, node2, epilogue_runtime) -> float:
     # if extra memory is read by epilogue, add to minimum choice
     total_read_bytes = node2.get_read_buffer_sizes()
     template_write_bytes = node1.get_write_buffer_sizes()
+    if template_write_bytes == 0:
+        return 0.0
     extra_bytes = total_read_bytes - template_write_bytes
     extra_bytes_ratio = extra_bytes / template_write_bytes
 
@@ -3758,8 +3764,7 @@ class Scheduler:
         hint_override: Optional[int] = None,
     ) -> str:
         """
-        Benchmark fused list of nodes and return the execution time
-        in milliseconds on randomly generated inputs.
+        Generate kernel source code from a list of pre-fused nodes.
         """
         assert len(nodes) > 0
         device = nodes[0].get_device()
@@ -3774,7 +3779,7 @@ class Scheduler:
         self, module: ModuleType, device: torch.device
     ) -> tuple[float, str]:
         """
-        Benchmark fused list of nodes and return the execution time
+        Benchmark a compiled module and return the execution time
         in milliseconds on randomly generated inputs.
         """
         self.current_device = device
@@ -3951,8 +3956,8 @@ class Scheduler:
 
     def _any_atomic_add(self, node_list: Sequence[BaseSchedulerNode]) -> bool:
         return any(
-            hasattr(n.node, "data")
-            and n.node is not None
+            n.node is not None
+            and hasattr(n.node, "data")
             and hasattr(n.node.data, "scatter_mode")
             and n.node.data.scatter_mode == "atomic_add"
             for n in node_list
@@ -4099,7 +4104,9 @@ class Scheduler:
                             min_ms_fused = ms_fused
                             ms_fused_choice = choice
                 multi_node._choice_timings[hint_override] = new_timings
-                assert isinstance(ms_fused_choice, TritonTemplateCallerBase)
+                if ms_fused_choice is None:
+                    # All compilations failed for this hint_override
+                    return FusionResult.fuse(False)
                 hint_override_best_fusion_choice[hint_override] = ms_fused_choice
 
             bench_epilogue = config.benchmark_epilogue_fusion
@@ -4488,7 +4495,9 @@ class Scheduler:
                 assert self.get_fused_node(node_key1) is node_key1
                 assert self.get_fused_node(node_key2) is node_key2
 
-                if not is_speedup() or self.will_fusion_create_cycle(node1, node2):
+                if not is_speedup() or self.will_fusion_create_cycle(
+                    node_key1, node_key2
+                ):
                     continue
 
                 self.fuse_two_nodes(node_key1, node_key2, fused_nodes)
@@ -4573,14 +4582,14 @@ class Scheduler:
         epilogue_template_nodes = OrderedSet(
             [n1 for n1, n2 in possible_fusions if is_epilogue_fusion(n1, n2)]
         )
-        new_possible_fusions = []
-        for n1, n2 in possible_fusions:
-            if is_prologue_fusion(n1, n2) and n1 in epilogue_template_nodes:
-                deferred_prologue_fusions.append((n1, n2))
+        # Remove deferred prologue fusions in-place so the caller sees the change
+        i = 0
+        while i < len(possible_fusions):
+            n1, n2 = possible_fusions[i]
+            if is_prologue_fusion(n1, n2) and n2 in epilogue_template_nodes:
+                deferred_prologue_fusions.append(possible_fusions.pop(i))
             else:
-                new_possible_fusions.append((n1, n2))
-
-        possible_fusions = new_possible_fusions
+                i += 1
 
     def fuse_nodes_once(
         self,
@@ -5353,7 +5362,7 @@ class Scheduler:
         # When memory access is small, reducing gpu kernel overhead is profitable over
         # slightly larger memory access.
         node1_write_memory = self.dep_size_hint(next(iter(node1.read_writes.writes)))
-        node2_write_memory = self.dep_size_hint(next(iter(node1.read_writes.writes)))
+        node2_write_memory = self.dep_size_hint(next(iter(node2.read_writes.writes)))
         if (
             max(node1_write_memory, node2_write_memory)
             > config.small_memory_access_threshold
@@ -5477,7 +5486,7 @@ class Scheduler:
                 why("prologue fusion not implemented for kernel for these inputs")
                 return False
 
-            if node1.has_aliasing_or_mutation() or node1.has_aliasing_or_mutation():
+            if node1.has_aliasing_or_mutation() or node2.has_aliasing_or_mutation():
                 why("template prologue can only fuse functional pointwise nodes")
                 return False
 
@@ -5781,7 +5790,8 @@ class Scheduler:
             node2.read_writes.reads | node2.read_writes.writes
         )
         return _construct_return_value(
-            sum(self.dep_size_hint(dep) for dep in common_memory_deps), False
+            sum(self.dep_size_hint(dep, count_bytes) for dep in common_memory_deps),
+            False,
         )
 
     def get_possible_fusions_with_highest_priority(
