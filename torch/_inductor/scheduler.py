@@ -4778,7 +4778,9 @@ class Scheduler:
         possible_fusions = []
         seen: set[tuple[BaseSchedulerNode, BaseSchedulerNode]] = set()
 
-        def check_all_pairs(nodes: list[BaseSchedulerNode]) -> None:
+        def check_all_pairs(
+            nodes: list[BaseSchedulerNode], aggressive: bool = False
+        ) -> None:
             for node1_index, node1 in enumerate(nodes):
                 for node2 in nodes[
                     node1_index + 1 : node1_index
@@ -4789,6 +4791,20 @@ class Scheduler:
                     if key in seen:
                         continue
                     seen.add(key)
+
+                    # In the aggressive fusion path, nodes are grouped only by
+                    # (device, iteration_shape) and most pairs share no buffers.
+                    # Those pairs will be rejected inside can_fuse_horizontal
+                    # because shared_data_score < threshold. Skip them early
+                    # using the cheap set intersection on cached buffer names.
+                    # Reductions are exempt because MixOrderReduction can fuse
+                    # pairs that share no buffers with the standard scoring.
+                    if aggressive and not (
+                        node1.is_reduction()
+                        or node2.is_reduction()
+                        or node1.used_buffer_names() & node2.used_buffer_names()
+                    ):
+                        continue
 
                     if self.can_fuse(node1, node2, is_reorder_round):
                         possible_fusions.append(key)
@@ -4814,7 +4830,7 @@ class Scheduler:
                 if group:
                     group_grouping[group].append(node)
             for node_grouping in group_grouping.values():
-                check_all_pairs(node_grouping)
+                check_all_pairs(node_grouping, aggressive=True)
 
         possible_fusions = self.get_possible_fusions_with_highest_priority(
             possible_fusions
