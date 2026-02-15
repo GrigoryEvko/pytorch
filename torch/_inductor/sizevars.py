@@ -248,10 +248,7 @@ class SizeVarAllocator:
 
         if expr.has(FloorDiv):
             expr = expr.replace(
-                FloorDiv(
-                    sympy.Wild("base", integer=True),
-                    sympy.Wild("divisor", integer=True),
-                ),
+                FloorDiv(_WILD_BASE, _WILD_DIVISOR),
                 visit_indexing_div,
             )
 
@@ -288,6 +285,9 @@ class SizeVarAllocator:
             if sizes[i] == 1:
                 # remove dim
                 sizes[i] = None
+
+        m1 = sympy_index_symbol("_merge_tester1")
+        m2 = sympy_index_symbol("_merge_tester2")
 
         def can_merge_dims(a, b):
             for k in range(len(strides)):
@@ -724,7 +724,7 @@ class SizeVarAllocator:
                 return sys.maxsize
             if expr in (-int_oo, -sympy.oo):
                 return -sys.maxsize
-            if fallback is not None and expr is sympy.nan or expr.has(sympy.nan):
+            if fallback is not None and (expr is sympy.nan or expr.has(sympy.nan)):
                 return fallback
 
         return None
