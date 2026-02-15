@@ -172,8 +172,10 @@ class SizeVarAllocator:
         """
 
         expr = join_dimensions(self.simplify(expr))
-        original_expr = expr
 
+        # Build var_to_range and axioms once -- they depend only on
+        # var_ranges and shape_env state, neither of which changes
+        # during the fixpoint loop below.
         var_to_range = dict(self.shape_env.var_to_range)
         var_to_range.update(
             {
@@ -187,16 +189,16 @@ class SizeVarAllocator:
             if var not in var_to_range:
                 var_to_range[var] = ValueRanges(0, IntInfinity())
 
+        axioms: tuple[Any, ...] = tuple(
+            ax
+            for var, upper_bound in var_ranges.items()
+            for ax in (0 <= var, var < upper_bound)
+        ) + self.shape_env.get_axioms()
+
         var_to_range_tuple = cast(
             tuple[tuple[sympy.Symbol, ValueRanges[sympy.Expr]]],
             tuple(var_to_range.items()),
         )
-
-        axioms = []
-        for var, upper_bound in var_ranges.items():
-            axioms.append(0 <= var)
-            axioms.append(var < upper_bound)
-        axioms = tuple(axioms) + self.shape_env.get_axioms()
 
         def statically_known(expr):
             evaluated = self.shape_env._maybe_evaluate_static(
@@ -239,20 +241,41 @@ class SizeVarAllocator:
                 return FloorDiv(base, divisor)
             return ModularIndexing(base, divisor, modulus)
 
-        if expr.has(ModularIndexing):
-            expr = expr.replace(
-                ModularIndexing(_WILD_BASE, _WILD_DIVISOR, _WILD_MODULUS),
-                visit_modular_indexing,
-            )
+        # Iterate to fixpoint instead of recursing. Each iteration applies
+        # pattern-based simplifications; if the expression changed we
+        # re-simplify and try again.  Bound the loop to avoid runaway
+        # chains on pathological inputs.
+        for _ in range(10):
+            original_expr = expr
 
-        if expr.has(FloorDiv):
-            expr = expr.replace(
-                FloorDiv(_WILD_BASE, _WILD_DIVISOR),
-                visit_indexing_div,
-            )
+            if expr.has(ModularIndexing):
+                expr = expr.replace(
+                    ModularIndexing(_WILD_BASE, _WILD_DIVISOR, _WILD_MODULUS),
+                    visit_modular_indexing,
+                )
 
-        if expr != original_expr:
-            return self._simplify_with_ranges(expr, var_ranges)
+            if expr.has(FloorDiv):
+                expr = expr.replace(
+                    FloorDiv(_WILD_BASE, _WILD_DIVISOR),
+                    visit_indexing_div,
+                )
+
+            if expr == original_expr:
+                break
+
+            expr = join_dimensions(self.simplify(expr))
+
+            # If re-simplification introduced symbols we haven't seen,
+            # give them a default range and rebuild the lookup tuple.
+            new_syms = expr.free_symbols - var_to_range.keys()
+            if new_syms:
+                for var in new_syms:
+                    var_to_range[var] = ValueRanges(0, IntInfinity())
+                var_to_range_tuple = cast(
+                    tuple[tuple[sympy.Symbol, ValueRanges[sympy.Expr]]],
+                    tuple(var_to_range.items()),
+                )
+
         return expr
 
     def _simplify_loops_impl(
@@ -1322,7 +1345,7 @@ def join_dimensions(expr: Expr) -> Expr:
     return _join_dimensions_cached(expr)
 
 
-@functools.lru_cache(256)
+@functools.lru_cache(1024)
 def _join_dimensions_cached(expr: Expr) -> Expr:
     """
     ModularIndexing(i0, 1, 32) + 32 * ModularIndexing(i0, 32, 4)
@@ -1336,54 +1359,56 @@ def _join_dimensions_cached(expr: Expr) -> Expr:
     """
     assert isinstance(expr, sympy.Add)
 
-    for term1 in expr.args:
-        m1 = term1.match(
+    # Single pass: match all terms and build lookup structures.
+    # Each ModularIndexing term matching scale * ModularIndexing(base, divisor, mod)
+    # is indexed by (base, divisor, scale) for O(1) partner lookup.
+    mod_terms: dict[
+        tuple[Expr, Expr, Expr], list[tuple[Expr, Expr]]
+    ] = {}  # key -> [(term, mod)]
+    term_set: set[Expr] = set()  # all FloorDiv terms for Phase 2 lookup
+    for term in expr.args:
+        m = term.match(
             _WILD_SCALE * ModularIndexing(_WILD_BASE, _WILD_DIVISOR, _WILD_MODULUS)
         )
-        if m1:
-            for term2 in expr.args:
-                m2 = term2.match(
-                    m1[_WILD_SCALE]
-                    * m1[_WILD_MODULUS]
-                    * ModularIndexing(
-                        m1[_WILD_BASE],
-                        m1[_WILD_DIVISOR] * m1[_WILD_MODULUS],
-                        _WILD_MODULUS2,
-                    )
-                )
-                if m2 and term1 != term2:
-                    expr = join_dimensions(
-                        expr
-                        - term1
-                        - term2
-                        + m1[_WILD_SCALE]
-                        * ModularIndexing(
-                            m1[_WILD_BASE],
-                            m1[_WILD_DIVISOR],
-                            m1[_WILD_MODULUS] * m2[_WILD_MODULUS2],
+        if m:
+            key = (m[_WILD_BASE], m[_WILD_DIVISOR], m[_WILD_SCALE])
+            mod_terms.setdefault(key, []).append((term, m[_WILD_MODULUS]))
+        term_set.add(term)
+
+    # Phase 1: ModularIndexing + ModularIndexing join.
+    # term1 = scale * ModularIndexing(base, divisor, mod1)
+    # term2 = scale * mod1 * ModularIndexing(base, divisor * mod1, mod2)
+    # For term2, its matched (base2, divisor2, scale2) = (base, divisor*mod1, scale*mod1).
+    for (base, divisor, scale), entries in mod_terms.items():
+        for term1, mod1 in entries:
+            partner_key = (base, divisor * mod1, scale * mod1)
+            partners = mod_terms.get(partner_key)
+            if partners:
+                for term2, mod2 in partners:
+                    if term1 != term2:
+                        return join_dimensions(
+                            expr
+                            - term1
+                            - term2
+                            + scale
+                            * ModularIndexing(base, divisor, mod1 * mod2)
                         )
-                    )
-                    return expr
-    for term1 in expr.args:
-        m1 = term1.match(
-            _WILD_SCALE * ModularIndexing(_WILD_BASE, _WILD_DIVISOR, _WILD_MODULUS)
-        )
-        if m1:
-            for term2 in expr.args:
-                m2 = term2.match(
-                    m1[_WILD_SCALE]
-                    * m1[_WILD_MODULUS]
-                    * FloorDiv(m1[_WILD_BASE], m1[_WILD_DIVISOR] * m1[_WILD_MODULUS])
+
+    # Phase 2: ModularIndexing + FloorDiv join.
+    # term1 = scale * ModularIndexing(base, divisor, mod1)
+    # term2 = scale * mod1 * FloorDiv(base, divisor * mod1)
+    # Compute the expected term2 and check membership in the term set.
+    for (base, divisor, scale), entries in mod_terms.items():
+        for term1, mod1 in entries:
+            expected_term2 = scale * mod1 * FloorDiv(base, divisor * mod1)
+            if expected_term2 in term_set:
+                return join_dimensions(
+                    expr
+                    - term1
+                    - expected_term2
+                    + scale * FloorDiv(base, divisor)
                 )
-                if m2 is not None:  # in case of success we get an empty dict here
-                    expr = join_dimensions(
-                        expr
-                        - term1
-                        - term2
-                        + m1[_WILD_SCALE]
-                        * FloorDiv(m1[_WILD_BASE], m1[_WILD_DIVISOR])
-                    )
-                    return expr
+
     return expr
 
 
