@@ -1299,6 +1299,27 @@ class SIMDScheduling(BaseScheduling):
 
     kernel_type: type[Any] = SIMDKernel  # override in subclass
 
+    def __init__(self, scheduler):
+        super().__init__(scheduler)
+        self._tiling_cache: dict[tuple[int, Any, Any], dict] = {}
+
+    def _cached_select_tiling(self, nodes, numel, reduction_numel=sympy.S.One):
+        """Cache select_tiling results for single-node calls.
+
+        In can_fuse(), the same node's tiling is recomputed for every fusion
+        candidate.  Caching avoids redundant stride analysis and
+        candidate_tilings work.  Combined (multi-node) tilings are always
+        computed fresh since the combination is unique to each pair.
+        """
+        if len(nodes) == 1:
+            key = (id(nodes[0]), numel, reduction_numel)
+            if key not in self._tiling_cache:
+                self._tiling_cache[key] = self.select_tiling(
+                    nodes, numel, reduction_numel
+                )
+            return self._tiling_cache[key]
+        return self.select_tiling(nodes, numel, reduction_numel)
+
     def group_fn(self, sizes):
         return tuple(V.graph.sizevars.simplify(sympy_product(s)) for s in sizes)
 
@@ -1357,7 +1378,7 @@ class SIMDScheduling(BaseScheduling):
                 # 3. If a candidate node (node2) uses a different loop order (e.g., (z,x,y,r)),
                 #    its tiling is incompatible with native matmul tiling (z,y,x,r).
                 #    This means _split_iteration_ranges will fail, so these nodes should not be fused.
-                tiling = self.select_tiling(node1.get_nodes(), numel1, rnumel1)
+                tiling = self._cached_select_tiling(node1.get_nodes(), numel1, rnumel1)
                 if not all(
                     SIMDKernel.is_compatible(
                         tiling.values(), n2.get_ranges(), reduction_numel=rnumel1
@@ -1407,28 +1428,33 @@ class SIMDScheduling(BaseScheduling):
                     return True
 
             # check for a bad combined tiling
-            tiling1 = self.select_tiling(node1.get_nodes(), numel1, rnumel1)
-            tiling2 = self.select_tiling(node2.get_nodes(), numel1, rnumel1)
-            tiling3 = self.select_tiling(
-                node1.get_nodes() + node2.get_nodes(), numel1, rnumel1
-            )
             if config.triton.tiling_prevents_pointwise_fusion:
-                cond = True
-                if len(tiling1) > 2:
-                    if len(tiling2) > 2:
-                        cond = tiling1 == tiling2 == tiling3
-                    else:
-                        cond = tiling1 == tiling3
-                elif len(tiling2) > 2:
-                    cond = tiling2 == tiling3
-                if not cond:
-                    why(
-                        "tiling mismatch (%s, %s, %s)",
-                        tiling1,
-                        tiling2,
-                        tiling3,
+                tiling1 = self._cached_select_tiling(
+                    node1.get_nodes(), numel1, rnumel1
+                )
+                tiling2 = self._cached_select_tiling(
+                    node2.get_nodes(), numel1, rnumel1
+                )
+                if len(tiling1) > 2 or len(tiling2) > 2:
+                    tiling3 = self.select_tiling(
+                        node1.get_nodes() + node2.get_nodes(), numel1, rnumel1
                     )
-                    return False
+                    cond = True
+                    if len(tiling1) > 2:
+                        if len(tiling2) > 2:
+                            cond = tiling1 == tiling2 == tiling3
+                        else:
+                            cond = tiling1 == tiling3
+                    elif len(tiling2) > 2:
+                        cond = tiling2 == tiling3
+                    if not cond:
+                        why(
+                            "tiling mismatch (%s, %s, %s)",
+                            tiling1,
+                            tiling2,
+                            tiling3,
+                        )
+                        return False
 
             return True
 
@@ -1446,7 +1472,9 @@ class SIMDScheduling(BaseScheduling):
                     and not node1.is_template()
                 ):
                     is_reduction_tiling_valid = tuple(
-                        self.select_tiling(node1.get_nodes(), numel1).values()
+                        self._cached_select_tiling(
+                            node1.get_nodes(), numel1
+                        ).values()
                     ) in (
                         (numel1, 1),
                         (numel2, rnumel2, 1),
@@ -1528,7 +1556,7 @@ class SIMDScheduling(BaseScheduling):
         def requires_closing_previous_reduction(node, node_schedule):
             if rnumel == 1:
                 return False
-            if not not_ready_yet_nodes & node.ancestors:
+            if not_ready_yet_nodes.isdisjoint(node.ancestors):
                 return False
             assert node_schedule and not isinstance(
                 node_schedule[-1], (EnableReduction, DisableReduction)
@@ -1567,9 +1595,9 @@ class SIMDScheduling(BaseScheduling):
         node1, node2 = node.node1, node.node2
 
         # Make sure there are no producer/consumer relationship
-        assert not (node1.ancestors & node2.get_operation_names()) and not (
-            node2.ancestors & node1.get_operation_names()
-        )
+        assert node1.ancestors.isdisjoint(
+            node2.get_operation_names()
+        ) and node2.ancestors.isdisjoint(node1.get_operation_names())
 
         self._codegen_mix_order_reduction(node1, node2)
 

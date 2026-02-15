@@ -816,6 +816,9 @@ benchmark_epilogue_fusion = (
 # Take how many of the top triton kernels to benchmark epilogue
 max_epilogue_benchmarked_choices = 1
 
+# maximum number of fusion rounds before stopping
+max_fusion_rounds = 10
+
 # how many nodes to allow into a single fusion
 max_fusion_size = 64
 

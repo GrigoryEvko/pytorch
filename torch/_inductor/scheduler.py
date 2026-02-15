@@ -288,10 +288,10 @@ class MixOrderReduction:
         if not node1.is_reduction() or not node2.is_reduction():
             return False
 
-        if (node1.ancestors & node2.get_operation_names()) or (
-            node2.ancestors & node1.get_operation_names()
-        ):
-            # the two reductions have no producer/consumer relationship
+        if not node1.ancestors.isdisjoint(
+            node2.get_operation_names()
+        ) or not node2.ancestors.isdisjoint(node1.get_operation_names()):
+            # the two reductions have a producer/consumer relationship
             return False
 
         # check for mix reduction orders
@@ -529,7 +529,7 @@ class SchedulerDonatedBuffer(SchedulerBuffer):
 
 
 class BaseSchedulerNode:
-    ancestors: OrderedSet[str]
+    ancestors: set[str]
     group: tuple[torch.device, tuple[tuple[sympy.Expr, ...], ...]]
     last_usage: OrderedSet[str]
     # .min_order and .max_order are only relevant for "grouped" nodes such as FusedSchedulerNode.
@@ -557,7 +557,7 @@ class BaseSchedulerNode:
 
     def _init_from_node(self, node: ir.Operation) -> None:
         self.node = node
-        self.ancestors = OrderedSet()
+        self.ancestors = set()
         self.last_usage = OrderedSet[
             str
         ]()  # buffers that won't be used after this kernel
@@ -830,10 +830,8 @@ class BaseSchedulerNode:
             return
 
         # NOTE remove V.graph.removed_operations once deps issue is fixed
-        inconsequential_nodes = (
-            self.ancestors
-            | V.graph.removed_operations
-            | self.scheduler.completed_operations
+        inconsequential_nodes = self.ancestors.union(
+            V.graph.removed_operations, self.scheduler.completed_operations
         )
 
         def single_index_in_fused_node(buf_to_be_inplaced: SchedulerBuffer) -> bool:
@@ -1850,8 +1848,8 @@ def init_group_node(
     group_snode.snodes = snodes
     group_snode.scheduler = scheduler
     group_snode.node = None
-    group_snode.ancestors = OrderedSet.union(
-        *[x.ancestors for x in snodes if x.ancestors is not None]
+    group_snode.ancestors = set().union(
+        *(x.ancestors for x in snodes if x.ancestors is not None)
     )
 
     refresh_group_node_dependencies(group_snode)
@@ -2153,19 +2151,19 @@ class FusedMixOrderReductions(FusedSchedulerNode):
         if not self.scheduler.can_fuse(node1, node2, allow_mix_order_reduction=False):
             return False
 
-        def _get_ancestors(nodes: tuple[BaseSchedulerNode, ...]) -> OrderedSet[str]:
-            out = OrderedSet()
-            return out.union(*(n.ancestors for n in nodes))
+        def _get_ancestors(nodes: tuple[BaseSchedulerNode, ...]) -> set[str]:
+            return set().union(*(n.ancestors for n in nodes))
 
         def _get_operation_names(
             nodes: tuple[BaseSchedulerNode, ...],
-        ) -> OrderedSet[str]:
-            out = OrderedSet()
-            return out.union(*(n.get_operation_names() for n in nodes))
+        ) -> set[str]:
+            return set().union(*(n.get_operation_names() for n in nodes))
 
         if other_nodes:
-            if (_get_ancestors((node1, node2)) & _get_operation_names(other_nodes)) or (
-                _get_ancestors(other_nodes) & _get_operation_names((node1, node2))
+            if not _get_ancestors((node1, node2)).isdisjoint(
+                _get_operation_names(other_nodes)
+            ) or not _get_ancestors(other_nodes).isdisjoint(
+                _get_operation_names((node1, node2))
             ):
                 return False
 
@@ -3652,9 +3650,9 @@ class Scheduler:
         Populate each node.ancestors
         """
         # note self.nodes is topologically sorted
-        name_to_ancestors: dict[str, OrderedSet[str]] = {}
+        name_to_ancestors: dict[str, set[str]] = {}
         for node in self.nodes:
-            ancestors: OrderedSet[str] = OrderedSet()
+            ancestors: set[str] = set()
             for dep in node.unmet_dependencies:
                 dep_node_name = self.name_to_buf[dep.name].defining_op_name()
                 ancestors.add(dep_node_name)
@@ -3700,24 +3698,37 @@ class Scheduler:
         with dynamo_timed(
             "Scheduler.fused_nodes", log_pt2_compile_event=True, log_waitcounter=True
         ):
-            for i in range(10):
+            max_rounds = config.max_fusion_rounds
+            first_round_fusions = 0
+            for i in range(max_rounds):
                 old_len = len(nodes)
                 fusion_log.debug(
-                    "===== attempting fusion (%d/10): %d nodes =====",
+                    "===== attempting fusion (%d/%d): %d nodes =====",
                     i + 1,
+                    max_rounds,
                     old_len,
                 )
                 nodes = self.fuse_nodes_once(nodes, is_reorder_round=False)
                 new_len = len(nodes)
+                fusions = old_len - new_len
                 fusion_log.debug(
-                    "completed fusion round (%d/10): fused %d nodes into %d nodes\n",
+                    "completed fusion round (%d/%d): fused %d nodes into %d nodes\n",
                     i + 1,
+                    max_rounds,
                     old_len,
                     new_len,
                 )
-                if new_len == old_len or new_len == 1:
+                if fusions == 0 or new_len == 1:
                     fusion_log.debug(
                         "===== fusion complete (%d iterations) =====", i + 1
+                    )
+                    break
+                if i == 0:
+                    first_round_fusions = fusions
+                elif first_round_fusions > 0 and fusions < first_round_fusions // 10:
+                    fusion_log.debug(
+                        "===== fusion early stop: diminishing returns (%d iterations) =====",
+                        i + 1,
                     )
                     break
 
@@ -4368,6 +4379,11 @@ class Scheduler:
     ) -> BaseSchedulerNode:
         fusion_log.debug("fusing %s with %s", node1.get_name(), node2.get_name())
 
+        # Apply the loop reorder that was speculatively evaluated during
+        # can_fuse. This is the commit point: the reorder only becomes
+        # permanent when the fusion is actually performed.
+        self._apply_loop_reorder_for_fusion(node1, node2)
+
         device = node1.get_device()
         assert node2.get_device() == device
         node3 = self.get_backend(device).fuse(node1, node2)
@@ -4603,6 +4619,7 @@ class Scheduler:
             - self.can_fuse(): checks if a fusion is legal
             - self.score_fusion(): assigns priority to a given fusion
         """
+        self._score_fusion_memory_cache.clear()
         self.prune_redundant_deps(nodes)
         fused_nodes = OrderedSet(nodes)
         if fusion_log.isEnabledFor(logging.DEBUG):
@@ -4723,7 +4740,7 @@ class Scheduler:
         Helper to find all legal fusion opportunities, sorted by self.score_fusion()
         """
         possible_fusions = []
-        seen = OrderedSet[tuple[BaseSchedulerNode, BaseSchedulerNode]]()
+        seen: set[tuple[BaseSchedulerNode, BaseSchedulerNode]] = set()
 
         def check_all_pairs(nodes: list[BaseSchedulerNode]) -> None:
             for node1_index, node1 in enumerate(nodes):
@@ -4777,41 +4794,33 @@ class Scheduler:
         Finds whether there's a path from node1 to node2 (or vice-versa)
         caused indirectly by other fusions.
         """
-        # since we are just returning boolean here, use slightly faster, unordered set
-        visited = OrderedSet[FusedSchedulerNode]()
+        visited: set[FusedSchedulerNode] = set()
+        merged_min = min(node1.min_order, node2.min_order)
 
         def found_path(node: BaseSchedulerNode) -> bool:
-            # only fused nodes can introduce new ancestors.
             if isinstance(node, FusedSchedulerNode) and node not in visited:
+                if node.max_order < merged_min:
+                    return False
                 visited.add(node)
                 if node.get_operation_names().issubset(combined_ancestors):
-                    # All fusion outputs are in ancestors of node1 and node2, thus
-                    # cannot introduce new path:
-                    #
-                    # 1. if output is neither descendent of node1 or node2, the
-                    #        output cannot introduce a path
-                    # 2. due to [can_fuse]: if WLOG output is descendent of node1, it cannot be
-                    #        on path(node1->node2), hence it cannot be ancestor of node2
-                    # 3. due to [acyclic]: if WLOG output is descendent of node1, it cannot be
-                    #        ancestor of node1
                     return False
-                else:
-                    # continue DFS of new ancestors introduced by the fusion
-                    return bool(combined_names & node.ancestors) or any(
-                        found_path(self.name_to_fused_node[n])
-                        for n in node.ancestors - combined_ancestors
-                    )
+                if not combined_names.isdisjoint(node.ancestors):
+                    return True
+                new_fused = {
+                    self.name_to_fused_node[n]
+                    for n in node.ancestors - combined_ancestors
+                }
+                return any(found_path(fn) for fn in new_fused)
             return False
 
-        # as above - use slightly faster, unordered set
-        combined_names = (
-            node1.get_operation_names()._dict.keys()
-            | node2.get_operation_names()._dict.keys()
+        combined_names = set(node1.get_operation_names()) | set(
+            node2.get_operation_names()
         )
-        combined_ancestors = (
-            node1.ancestors._dict.keys() | node2.ancestors._dict.keys()
-        ) - combined_names
-        cycle = any(found_path(self.name_to_fused_node[n]) for n in combined_ancestors)
+        combined_ancestors = (node1.ancestors | node2.ancestors) - combined_names
+        ancestor_fused_nodes = {
+            self.name_to_fused_node[n] for n in combined_ancestors
+        }
+        cycle = any(found_path(node) for node in ancestor_fused_nodes)
         if cycle:
             WhyNoFuse(node1, node2)("will create cycle")
         return cycle
@@ -4877,49 +4886,42 @@ class Scheduler:
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode, threshold: int
     ) -> bool:
         # After fusion, we need to calculate the unique I/O buffers
-        # accounting for buffers that become internal (removed through fusion)
+        # accounting for buffers that become internal (removed through fusion).
+        # Uses plain sets since we only need the final count.
 
-        # Get all nodes that will be in the fused node
+        # Build read/write name sets once per node, reuse for both
+        # individual and combined set computations
+        node1_read_names: set[str] = {dep.name for dep in node1.read_writes.reads}
+        node2_read_names: set[str] = {dep.name for dep in node2.read_writes.reads}
+        node1_write_names: set[str] = {dep.name for dep in node1.read_writes.writes}
+        node2_write_names: set[str] = {dep.name for dep in node2.read_writes.writes}
+
+        all_read_names = node1_read_names | node2_read_names
+        all_write_names = node1_write_names | node2_write_names
+
+        # Upper-bound short-circuit: if total unique IO fits, skip removal logic
+        if len(all_read_names | all_write_names) <= threshold:
+            return False
+
+        # Reads that become internal: node2 reads that are outputs of node1
+        reads_removed = node2_read_names & node1_write_names
+
+        # Writes that become internal: node1 writes only consumed within fused node
         fused_node_names = OrderedSet(
-            [node.get_name() for node in node1.get_nodes()]
-            + [node.get_name() for node in node2.get_nodes()]
+            node.get_name()
+            for node in itertools.chain(node1.get_nodes(), node2.get_nodes())
         )
-
-        # Calculate node2 reads that can be removed through fusion,
-        # i.e. node2 reads that are outputs of node1
-        node1_write_names = OrderedSet(dep.name for dep in node1.read_writes.writes)
-        node2_read_names = OrderedSet(dep.name for dep in node2.read_writes.reads)
-        reads_removed_through_fusion = node2_read_names & node1_write_names
-
-        # Calculate node1 writes that can be removed through fusion,
-        # i.e. node1 writes that are only read by node2
-        writes_removed_through_fusion: OrderedSet[str] = OrderedSet()
-        for write_dep in node1.read_writes.writes:
+        writes_removed: set[str] = {
+            write_dep.name
+            for write_dep in node1.read_writes.writes
             if self.can_buffer_be_removed_through_fusion(
                 write_dep.name, fused_node_names
-            ):
-                writes_removed_through_fusion.add(write_dep.name)
+            )
+        }
 
-        # Get all unique reads (union of both nodes' reads)
-        all_read_names = OrderedSet(
-            dep.name for dep in node1.read_writes.reads
-        ) | OrderedSet(dep.name for dep in node2.read_writes.reads)
-
-        # Get all unique writes (union of both nodes' writes)
-        all_write_names = OrderedSet(
-            dep.name for dep in node1.read_writes.writes
-        ) | OrderedSet(dep.name for dep in node2.read_writes.writes)
-
-        # Remove reads that become internal
-        unique_reads = all_read_names - reads_removed_through_fusion
-
-        # Remove writes that become internal
-        unique_writes = all_write_names - writes_removed_through_fusion
-
-        # Get all unique buffer names (reads and writes combined, but no double counting)
-        unique_io_buffers = unique_reads | unique_writes
-
-        return len(unique_io_buffers) > threshold
+        unique_reads = all_read_names - reads_removed
+        unique_writes = all_write_names - writes_removed
+        return len(unique_reads | unique_writes) > threshold
 
     def are_long_distant_nodes(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
@@ -5147,11 +5149,158 @@ class Scheduler:
 
         # Refresh dependencies and calculate fusion score
         node2.refresh_dependencies(True, False)  # type: ignore[attr-defined]
+        self.invalidate_score_fusion_memory_cache(node2)
         score = self.score_fusion_memory(node1, node2)
         assert isinstance(score, int)
 
         fusion_log.info("Shared memory after inversion: %d", score)
         return score
+
+    def _speculative_reorder_score(
+        self,
+        target_node: BaseSchedulerNode,
+        target_dep: MemoryDep,
+        other_dep: MemoryDep,
+        node1: BaseSchedulerNode,
+        node2: BaseSchedulerNode,
+    ) -> int:
+        """Compute what score_fusion_memory would return if target_node's loops were reordered.
+
+        Temporarily applies the reorder to compute the score, then fully restores
+        the node's original state. No permanent side effects -- the counter
+        metrics.num_loop_reordering is also left untouched.
+        """
+        if isinstance(target_node, SchedulerNode):
+            new_order = self._compute_loop_order(
+                target_node._sizes[0], target_dep, other_dep
+            )
+            if new_order is None:
+                return -1
+            saved_body = target_node._body
+            saved_sizes = target_node._sizes
+            saved_rw = target_node.read_writes
+            saved_unmet = target_node.unmet_dependencies
+            try:
+                target_node.apply_new_loop_order(new_order)
+                return typing.cast(int, self.score_fusion_memory(node1, node2))
+            finally:
+                target_node._body = saved_body
+                target_node._sizes = saved_sizes
+                target_node.read_writes = saved_rw
+                target_node.unmet_dependencies = saved_unmet
+                target_node.pointwise_read_writes.clear_cache(target_node)
+        elif isinstance(target_node, FusedSchedulerNode):
+            if target_node.is_template():
+                return -1
+            # Verify all snodes have consistent sizes
+            target_sizes = None
+            for snode in target_node.snodes:
+                assert isinstance(snode, SchedulerNode)
+                if target_sizes is not None and tuple(target_sizes) != tuple(snode._sizes[0]):
+                    loop_ordering_log.debug(
+                        "Can not reorder fused node due to different sizes"
+                    )
+                    return -1
+                target_sizes = snode._sizes[0]
+            assert target_sizes is not None
+            new_order = self._compute_loop_order(
+                target_sizes, target_dep, other_dep
+            )
+            if new_order is None:
+                return -1
+            saved_states = []
+            for snode in target_node.snodes:
+                assert isinstance(snode, SchedulerNode)
+                saved_states.append(
+                    (snode._body, snode._sizes, snode.read_writes, snode.unmet_dependencies)
+                )
+            saved_fused_rw = target_node.read_writes
+            saved_fused_unmet = target_node.unmet_dependencies
+            try:
+                for snode in target_node.snodes:
+                    assert isinstance(snode, SchedulerNode)
+                    snode.apply_new_loop_order(new_order)
+                refresh_group_node_dependencies(target_node)
+                return typing.cast(int, self.score_fusion_memory(node1, node2))
+            finally:
+                for snode, (sb, ss, sr, su) in zip(target_node.snodes, saved_states):
+                    assert isinstance(snode, SchedulerNode)
+                    snode._body = sb
+                    snode._sizes = ss
+                    snode.read_writes = sr
+                    snode.unmet_dependencies = su
+                    snode.pointwise_read_writes.clear_cache(snode)
+                target_node.read_writes = saved_fused_rw
+                target_node.unmet_dependencies = saved_fused_unmet
+        return -1
+
+    @staticmethod
+    def _compute_loop_order(
+        target_sizes: Sequence[sympy.Expr],
+        target_dep: MemoryDep,
+        other_dep: MemoryDep,
+    ) -> Optional[list[int]]:
+        """Pure computation: decide the loop order to match, no mutation."""
+        if len(target_sizes) == target_dep.num_vars == other_dep.num_vars:
+            return target_dep.decide_loop_order_to_match(other_dep)
+        return None
+
+    def _apply_loop_reorder_for_fusion(
+        self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> None:
+        """Recompute and permanently apply the loop reorder right before fusion.
+
+        This mirrors the logic of shared_data_after_reordering_loop but actually
+        commits the reorder (mutates the node and increments the metric counter).
+        Called from fuse_two_nodes after the fusion decision is final.
+        """
+        if not config.loop_ordering_after_fusion or any(
+            n.is_cpu() for n in [node1, node2]
+        ):
+            return
+        if node1.is_template() or node2.is_template():
+            return
+
+        node1_buffer_names = node1.read_writes.buffer_names()
+        node2_buffer_names = node2.read_writes.buffer_names()
+        common_buffer_names = node1_buffer_names & node2_buffer_names
+        if not common_buffer_names:
+            return
+
+        node1_name2dep = {dep.name: dep for dep in node1.read_writes.reads_and_writes()}
+        node2_name2dep = {dep.name: dep for dep in node2.read_writes.reads_and_writes()}
+
+        candidates = []
+        for buffer_name in common_buffer_names:
+            lhs_dep = node1_name2dep[buffer_name]
+            rhs_dep = node2_name2dep[buffer_name]
+            if (
+                lhs_dep.normalize_with_stride_order()
+                == rhs_dep.normalize_with_stride_order()
+            ):
+                candidates.append(
+                    (
+                        V.graph.sizevars.size_hint(lhs_dep.get_numel(), fallback=0),
+                        lhs_dep,
+                        rhs_dep,
+                    )
+                )
+
+        if len(candidates) == 0:
+            return
+
+        _numel, lhs_dep, rhs_dep = max(candidates, key=operator.itemgetter(0))
+
+        if not isinstance(lhs_dep, MemoryDep) or not isinstance(rhs_dep, MemoryDep):
+            return
+
+        if lhs_dep.num_vars != rhs_dep.num_vars:
+            return
+
+        if not node1.is_reduction():
+            node1.reorder_loops_by_dep_pair(lhs_dep, rhs_dep)
+        elif not node2.is_reduction():
+            node2.reorder_loops_by_dep_pair(rhs_dep, lhs_dep)
 
     def shared_data_after_reordering_loop(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
@@ -5225,23 +5374,25 @@ class Scheduler:
                 return self.dep_size_hint(lhs_dep)
             return -1
 
-        reordered = False
-        # Only reorder loops for pointwise for now
+        # Determine which node to reorder and the dep pair direction
         if not node1.is_reduction():
-            reordered = node1.reorder_loops_by_dep_pair(lhs_dep, rhs_dep)
+            target_node, target_dep, other_dep_for_match = node1, lhs_dep, rhs_dep
         elif not node2.is_reduction():
-            reordered = node2.reorder_loops_by_dep_pair(rhs_dep, lhs_dep)
+            target_node, target_dep, other_dep_for_match = node2, rhs_dep, lhs_dep
         else:
             loop_ordering_log.debug(
                 "Don't reorder loops since both nodes are reductions: %s v.s. %s",
                 node1.get_name(),
                 node2.get_name(),
             )
+            return -1
 
-        return (
-            typing.cast(int, self.score_fusion_memory(node1, node2))
-            if reordered
-            else -1
+        # Compute score speculatively: temporarily apply the reorder,
+        # compute the fusion score, then fully restore the original state.
+        # The real reorder is applied later in _apply_loop_reorder_for_fusion
+        # only when the fusion is actually committed in fuse_two_nodes.
+        return self._speculative_reorder_score(
+            target_node, target_dep, other_dep_for_match, node1, node2
         )
 
     def unfusable_node(self, node: BaseSchedulerNode) -> bool:
@@ -5457,7 +5608,7 @@ class Scheduler:
             why("node2 is extern or nop")
             return False
 
-        if node2.get_operation_names() & node1.ancestors:
+        if not node1.ancestors.isdisjoint(node2.get_operation_names()):
             why("node1 must go before node2")
             return False
 
@@ -5558,6 +5709,7 @@ class Scheduler:
         ):
             (expand_dim, smaller_node, expand_size) = expand_analysis
             smaller_node.expand_dimension_for_pointwise_node(expand_dim, expand_size)
+            self.invalidate_score_fusion_memory_cache(smaller_node)
             shared_data_score = self.score_fusion_memory(node1, node2)
             assert isinstance(shared_data_score, int)
 
@@ -5582,7 +5734,7 @@ class Scheduler:
         if not V.choices.can_fuse(self, node1, node2, shared_data_score):
             return False
 
-        if node1.get_operation_names() & node2.ancestors:
+        if not node2.ancestors.isdisjoint(node1.get_operation_names()):
             # node2 depends on node1 outputs
             return (
                 self.can_fuse_vertical(node1, node2)
@@ -5641,7 +5793,9 @@ class Scheduler:
         node1_op_names = node1.get_operation_names()
         for name in remaining_deps:
             op_name = self.name_to_buf[name].defining_op_name()
-            if node1_op_names & self.name_to_fused_node[op_name].ancestors:
+            if not self.name_to_fused_node[op_name].ancestors.isdisjoint(
+                node1_op_names
+            ):
                 why("intermediate nodes between node1 & node2")
                 return False
 
@@ -5740,38 +5894,24 @@ class Scheduler:
     def dep_size_hint(self, dep: Dep, count_bytes: bool = True) -> int:
         return V.graph.get_dep_size_hint(dep, count_bytes)
 
-    def score_fusion_memory(
+    def _compute_score_fusion_memory(
         self,
         node1: BaseSchedulerNode,
         node2: BaseSchedulerNode,
-        count_bytes: bool = True,
-        return_is_mix_order_reduction: bool = False,
-        allow_mix_order_reduction: bool = True,
-    ) -> int | tuple[int, bool]:
+        count_bytes: bool,
+        allow_mix_order_reduction: bool,
+    ) -> tuple[int, bool]:
         """
-        The first term in our fusion score that estimates number of saved
-        memory operations.
+        Core computation for score_fusion_memory.
+        Returns (score, is_mix_order_reduction).
         """
-
-        def _construct_return_value(score, is_mix_order_reduction):
-            return (
-                (score, is_mix_order_reduction)
-                if return_is_mix_order_reduction
-                else score
-            )
-
         if allow_mix_order_reduction and MixOrderReduction.can_fuse(node1, node2):
-            # The fusion score for mix order reduction only count
-            # numel so far. It's actually fine. This makes other fusions
-            # sharing the same amount of numels go first; but make
-            # fusions only share weight/bias go later.
             score = MixOrderReduction.get_fusion_score(node1, node2)
-            return _construct_return_value(score, True)
+            return (score, True)
 
         node1_dep_len = len(node1.read_writes.reads) + len(node1.read_writes.writes)
         node2_dep_len = len(node2.read_writes.reads) + len(node2.read_writes.writes)
 
-        # optimization: iter over smaller set
         if min(node1_dep_len, node2_dep_len) * 4 < max(node1_dep_len, node2_dep_len):
             if node1_dep_len > node2_dep_len:
                 node1, node2 = node2, node1
@@ -5782,17 +5922,60 @@ class Scheduler:
                 if dep in node2.read_writes.reads or dep in node2.read_writes.writes
             ]
 
-            return _construct_return_value(
-                sum(self.dep_size_hint(dep, count_bytes) for dep in deps), False
-            )
+            return (sum(self.dep_size_hint(dep, count_bytes) for dep in deps), False)
 
         common_memory_deps = (node1.read_writes.reads | node1.read_writes.writes) & (
             node2.read_writes.reads | node2.read_writes.writes
         )
-        return _construct_return_value(
+        return (
             sum(self.dep_size_hint(dep, count_bytes) for dep in common_memory_deps),
             False,
         )
+
+    def invalidate_score_fusion_memory_cache(
+        self, node: BaseSchedulerNode
+    ) -> None:
+        """
+        Evict cached score_fusion_memory entries involving a node whose
+        read_writes have been mutated (e.g. by loop reordering or dimension
+        expansion).
+        """
+        node_id = id(node)
+        to_remove = [
+            k
+            for k in self._score_fusion_memory_cache
+            if k[0] == node_id or k[1] == node_id
+        ]
+        for k in to_remove:
+            del self._score_fusion_memory_cache[k]
+
+    def score_fusion_memory(
+        self,
+        node1: BaseSchedulerNode,
+        node2: BaseSchedulerNode,
+        count_bytes: bool = True,
+        return_is_mix_order_reduction: bool = False,
+        allow_mix_order_reduction: bool = True,
+    ) -> int | tuple[int, bool]:
+        """
+        The first term in our fusion score that estimates number of saved
+        memory operations. Results are cached per fusion round to avoid
+        redundant recomputation across can_fuse /
+        can_fusion_increase_peak_memory / score_fusion calls for the same
+        node pair.
+        """
+        cache_key = (id(node1), id(node2), count_bytes, allow_mix_order_reduction)
+        cached = self._score_fusion_memory_cache.get(cache_key)
+        if cached is None:
+            cached = self._compute_score_fusion_memory(
+                node1, node2, count_bytes, allow_mix_order_reduction
+            )
+            self._score_fusion_memory_cache[cache_key] = cached
+
+        score, is_mix_order_reduction = cached
+        if return_is_mix_order_reduction:
+            return (score, is_mix_order_reduction)
+        return score
 
     def get_possible_fusions_with_highest_priority(
         self, possible_fusions: list[tuple[BaseSchedulerNode, BaseSchedulerNode]]
