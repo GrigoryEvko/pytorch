@@ -2929,34 +2929,34 @@ def pass_execution_and_save(
 ) -> None:
     from .pattern_matcher import stable_topological_sort
 
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-    ) as f:
-        before_io = io.StringIO()
-        after_io = io.StringIO()
-        ShapeProp(gm=gm, fake_mode=detect_fake_mode(inp)).propagate(*inp)
-        print(f"Before:\n{gm.graph}", file=f)
-        print(gm.graph, file=before_io)
-        start_time = datetime.now()
-        with GraphTransformObserver(gm, msg):
-            func(gm.graph)
-        time_elapsed = datetime.now() - start_time
-        # recompile graph
+    before_io = io.StringIO()
+    after_io = io.StringIO()
+    ShapeProp(gm=gm, fake_mode=detect_fake_mode(inp)).propagate(*inp)
+    print(gm.graph, file=before_io)
+    start_time = datetime.now()
+    with GraphTransformObserver(gm, msg):
+        func(gm.graph)
+    time_elapsed = datetime.now() - start_time
+    print(gm.graph, file=after_io)
+
+    graph_changed = before_io.getvalue() != after_io.getvalue()
+    if graph_changed:
         stable_topological_sort(gm.graph)
         gm.graph.lint()
         gm.recompile()
 
-        print(f"After:\n{gm.graph}", file=f)
-        print(gm.graph, file=after_io)
-        t = before_io.getvalue() == after_io.getvalue()
-        log.info(
-            "%s, save before/after graph to %s, graph before/after are the same = %s, time elapsed = %s",
-            msg,
-            f.name,
-            t,
-            time_elapsed,
-        )
+    if log.isEnabledFor(logging.INFO):
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", delete=False
+        ) as f:
+            f.write(f"Before:\n{before_io.getvalue()}\n\nAfter:\n{after_io.getvalue()}")
+            log.info(
+                "%s, save before/after graph to %s, graph changed = %s, time elapsed = %s",
+                msg,
+                f.name,
+                graph_changed,
+                time_elapsed,
+            )
 
 
 def is_multi_outputs_template(input_buf: Optional[Union[Buffer, Operation]]) -> bool:

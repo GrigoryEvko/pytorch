@@ -285,19 +285,18 @@ def canonicalize_view_scatter_ops(graph: torch.fx.Graph) -> None:
     """
 
     node_to_view_base: dict[torch.fx.Node, torch.fx.Node] = {}
-    node_to_view_op: dict[torch.fx.Node, list[ViewOp]] = defaultdict(list)
+    node_to_view_op: dict[torch.fx.Node, tuple[ViewOp, ...]] = defaultdict(tuple)
 
     def handle_views(node: torch.fx.Node):
         inp = node.args[0]
         node_to_view_base[node] = node_to_view_base.get(inp, inp)  # type: ignore[arg-type, assignment]
-        node_to_view_op[node] = [
-            *node_to_view_op[inp],  # type: ignore[index]
+        node_to_view_op[node] = node_to_view_op[inp] + (  # type: ignore[index]
             ViewOp(
                 node.target,  # type: ignore[arg-type]
                 args=node.args[1:],
                 kwargs=node.kwargs,
             ),
-        ]
+        )
 
     def handle_view_scatter(node: torch.fx.Node):
         assert len(node.args) >= 2
@@ -317,10 +316,10 @@ def canonicalize_view_scatter_ops(graph: torch.fx.Graph) -> None:
 
             inp_base = node_to_view_base.get(inp, inp)  # type: ignore[arg-type]
             src_base = node_to_view_base.get(src_inp, src_inp)  # type: ignore[arg-type]
-            return inp_base is src_base and node_to_view_op[src_inp] == [  # type: ignore[index]
+            return inp_base is src_base and node_to_view_op[src_inp] == (  # type: ignore[index]
                 *node_to_view_op[inp],  # type: ignore[index]
                 scatter_view_op,
-            ]
+            )
 
         if not can_fuse():
             with graph.inserting_before(node):
@@ -438,9 +437,13 @@ def reinplace_inplaceable_ops_core(graph: torch.fx.Graph) -> None:
     mutated_inputs = OrderedSet[Any]()
     storage_to_nodes = defaultdict(list)
     node_order: dict[Any, int] = {}
+    node_storage_cache: dict[Any, int | None] = {}
     for i, node in enumerate(reversed(graph.nodes)):
         node_order[node] = len(graph.nodes) - i - 1
-        storage_to_nodes[get_node_storage(node)].append(node)
+        storage = get_node_storage(node)
+        node_storage_cache[node] = storage
+        if storage is not None:
+            storage_to_nodes[storage].append(node)
         if node.target is aten.copy_.default and node.args[0].op in (
             "placeholder",
             "get_attr",
@@ -464,14 +467,23 @@ def reinplace_inplaceable_ops_core(graph: torch.fx.Graph) -> None:
 
             mutated_inputs.add(node.args[0])
 
+    # Per-pass memoization for is_meta_only_user to avoid O(M^N) traversal
+    _meta_only_cache: dict[Any, bool] = {}
+
     def any_use_of_views_after_node(node, shared_view_nodes, *, copy_node, mutated_arg):
         node_loc = node_order[node]
         copy_node_loc = node_order[copy_node] if copy_node is not None else None
 
         def is_meta_only_user(node):
+            cached = _meta_only_cache.get(node)
+            if cached is not None:
+                return cached
             if _is_view_op(node.target):
-                return all(is_meta_only_user(u) for u in node.users)
-            return node.target in META_ONLY_OPS
+                result = all(is_meta_only_user(u) for u in node.users)
+            else:
+                result = node.target in META_ONLY_OPS
+            _meta_only_cache[node] = result
+            return result
 
         for view in shared_view_nodes:
             for user in view.users:
@@ -510,7 +522,7 @@ def reinplace_inplaceable_ops_core(graph: torch.fx.Graph) -> None:
 
         if isinstance(mutated_arg, (list, tuple)):
             # TODO Using _overlap here causes a several issues.
-            unique_storages = OrderedSet(get_node_storage(arg) for arg in mutated_arg)
+            unique_storages = OrderedSet(node_storage_cache.get(arg) for arg in mutated_arg)
             if len(unique_storages) != len(mutated_arg):
                 # At least two Tensors in mutated_arg alias each other, so we can't reinplace it.
                 # We can probably do better (that is, reinplace one of them and clone the other)
@@ -518,10 +530,11 @@ def reinplace_inplaceable_ops_core(graph: torch.fx.Graph) -> None:
                 return False
             return all(can_inplace(node, arg) for arg in mutated_arg)
 
-        if get_node_storage(mutated_arg) is None:
+        storage = node_storage_cache.get(mutated_arg)
+        if storage is None:
             return False
 
-        shared_view_nodes = storage_to_nodes[get_node_storage(mutated_arg)]
+        shared_view_nodes = storage_to_nodes[storage]
 
         # Only keep tensor that might overlap with mutated_arg.
         shared_view_nodes = [
@@ -620,9 +633,10 @@ def reinplace_inplaceable_ops_core(graph: torch.fx.Graph) -> None:
         def tensor_with_same_storage_already_reinplaced(arg):
             if isinstance(arg, (list, tuple)):
                 return any(
-                    get_node_storage(a) in storage_of_reinplaced_args for a in arg
+                    node_storage_cache.get(a) in storage_of_reinplaced_args
+                    for a in arg
                 )
-            return get_node_storage(mutated_arg) in storage_of_reinplaced_args
+            return node_storage_cache.get(mutated_arg) in storage_of_reinplaced_args
 
         for arg in old_tensors_to_clone:
             assert arg in kwargs
@@ -658,9 +672,9 @@ def reinplace_inplaceable_ops_core(graph: torch.fx.Graph) -> None:
 
                 if isinstance(mutated_arg, (list, tuple)):
                     for a in mutated_arg:
-                        storage_of_reinplaced_args.add(get_node_storage(a))
+                        storage_of_reinplaced_args.add(node_storage_cache.get(a))
                 else:
-                    storage_of_reinplaced_args.add(get_node_storage(mutated_arg))
+                    storage_of_reinplaced_args.add(node_storage_cache.get(mutated_arg))
             else:
                 if should_attempt_reinplace:
                     missed_args.append(arg)
@@ -913,11 +927,19 @@ def reinplace_inplaceable_ops_core(graph: torch.fx.Graph) -> None:
                     replace_dict[copy_node] = copy_node.args[0]
 
                 node.target = inplaceable_op.inplace_op
-    for node, replacement in replace_dict.items():
-        while replacement in replace_dict:
-            replacement = replace_dict[replacement]
-        replace_dict[node] = replacement
+    # Path compression: resolve all chains to their final target in one pass
+    for node in replace_dict:
+        root = replace_dict[node]
+        while root in replace_dict:
+            root = replace_dict[root]
+        # Compress every node along the chain
+        current = node
+        while current in replace_dict and replace_dict[current] is not root:
+            nxt = replace_dict[current]
+            replace_dict[current] = root
+            current = nxt
 
+    for node, replacement in list(replace_dict.items()):
         node.replace_all_uses_with(replacement)
         graph.erase_node(node)
 

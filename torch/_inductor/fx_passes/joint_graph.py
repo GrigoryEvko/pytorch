@@ -4,7 +4,7 @@ import itertools
 import logging
 import operator
 import typing
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Sequence
 from typing import Any, Optional
 
@@ -199,14 +199,17 @@ def remove_redundant_views(gm: torch.fx.GraphModule):
                 existing_views.setdefault(to_type, node)
                 views[node] = existing_views
 
-        # Clean up unused views.
-        while True:
-            unused_views = [alias for alias in views if not alias.users]
-            if len(unused_views) == 0:
-                break
-            for unused in unused_views:
-                views.pop(unused)
-                graph.erase_node(unused)
+        # Clean up unused views via worklist (O(V) instead of O(V²) fixpoint).
+        worklist = deque(alias for alias in views if not alias.users)
+        while worklist:
+            unused = worklist.popleft()
+            if unused not in views:
+                continue
+            for inp in unused.all_input_nodes:
+                if inp in views and len(inp.users) == 1:
+                    worklist.append(inp)
+            views.pop(unused)
+            graph.erase_node(unused)
 
 
 class UniformValueConstantFolder(ConstantFolder):
