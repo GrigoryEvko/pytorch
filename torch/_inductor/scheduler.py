@@ -2937,6 +2937,9 @@ class Scheduler:
         self.seen_template_fusions: OrderedSet[
             tuple[BaseSchedulerNode, BaseSchedulerNode]
         ] = OrderedSet()
+        self._score_fusion_memory_cache: dict[
+            tuple[int, int, bool, bool], tuple[int, bool]
+        ] = {}
         # Must run first to correctly set dependencies, before all other passes that rely on
         # reading from .read_writes.reads or .unmet_dependencies
         self.nodes = comms.decide_global_ordering_of_comms(
