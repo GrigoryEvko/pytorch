@@ -69,6 +69,7 @@ from torch.utils._sympy.functions import CleanDiv, FloorDiv, Mod, ModularIndexin
 from torch.utils._sympy.symbol import SymT
 
 from . import config, dependencies
+from ._expr_fast import fast_expand
 from .codegen.common import (
     BackendFeature,
     CodegenSymbol,
@@ -1490,7 +1491,7 @@ class Reduction(Loops):
             def value_fn(
                 index: Sequence[_IntLike], rindex: Sequence[_IntLike]
             ) -> tuple[OpsValue, OpsValue]:
-                rindex = [sympy.expand(i) for i in rindex]
+                rindex = [fast_expand(i) for i in rindex]
                 return (
                     inner_fn(index, rindex),
                     ops.index_expr(flatten_index(rindex), torch.int64),
@@ -2939,7 +2940,7 @@ class ExpandView(BaseView):
     def _normalize_size(x: IRNode, new_size: Sequence[_IntLike]) -> Sequence[_IntLike]:
         """Replace `-1` with correct sizes"""
         sizevars = V.graph.sizevars
-        new_size = [sympy.expand(s) for s in new_size]
+        new_size = [fast_expand(s) for s in new_size]
         old_size = x.get_size()
         old_size = [None] * (len(new_size) - len(old_size)) + list(old_size)
         assert len(new_size) == len(old_size)
@@ -3188,8 +3189,8 @@ class View(GenericView):
 
     @staticmethod
     def handle_negative_index(idx: Expr, size: Expr) -> Expr:
-        idx = sympy.expand(idx)
-        size = sympy.expand(size)
+        idx = fast_expand(idx)
+        size = fast_expand(size)
         evaluate_expr = V.graph.sizevars.shape_env.evaluate_expr
         if evaluate_expr(sympy.Lt(idx, 0)):
             idx = idx + size
@@ -3612,7 +3613,7 @@ class SliceView(View):
         step: int = 1,
         clamp: bool = True,
     ) -> IRNode:
-        step = sympy.expand(step)
+        step = fast_expand(step)
         assert isinstance(step, Expr) or step > 0, step
         try:
             if start == 0 and end >= 2**63 - 1 and step == 1:
@@ -6803,7 +6804,7 @@ class ExternKernel(InputsKernel):
         _, add_var = var_builder("c")
         replacement = dict(zip(index_vars, reindex([add_var(x) for x in new_sizes])))
 
-        index = sympy_subs(sympy.expand(index), replacement)
+        index = sympy_subs(fast_expand(index), replacement)
         return index, tuple(new_sizes)
 
     @cache_on_self_and_args("ExternKernel")

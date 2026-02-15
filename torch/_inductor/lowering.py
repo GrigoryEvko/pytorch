@@ -58,6 +58,7 @@ from torch.utils._sympy.functions import (
 
 from .._dynamo.utils import import_submodule
 from . import config, inductor_prims, ir, test_operators  # NOQA: F401
+from ._expr_fast import fast_expand
 from .decomposition import decompositions, get_decompositions
 from .ir import (
     BaseView,
@@ -604,9 +605,7 @@ def broadcast_symbolic_shapes(a, b):
 
 def _maybe_expand(s):
     """Skip sympy.expand for int/Symbol/Integer which are already canonical."""
-    if isinstance(s, (int, sympy.Integer, sympy.Symbol)):
-        return s
-    return sympy.expand(s)
+    return fast_expand(s)
 
 
 def promote_constants(inputs, override_return_dtype=None, type_promotion_kind=None):
@@ -3403,14 +3402,14 @@ def slice_scatter(x, src, dim=0, start=None, end=None, step=1):
             mask.append(
                 ops.ge(
                     idx_dim,
-                    ops.index_expr(sympy.expand(start), torch.int64),
+                    ops.index_expr(fast_expand(start), torch.int64),
                 )
             )
         if end != dim_size:
             mask.append(
                 ops.lt(
                     idx_dim,
-                    ops.index_expr(sympy.expand(end), torch.int64),
+                    ops.index_expr(fast_expand(end), torch.int64),
                 )
             )
         if step != 1:
@@ -3640,7 +3639,7 @@ def tensor_constructor(fill_value):
         # All sizes at lowering time should be sympy.Symbol, not SymInt!
         for s in size:
             assert not isinstance(s, torch.SymInt)
-        size = [sympy.expand(s) for s in size]
+        size = [fast_expand(s) for s in size]
         return _full(fill_value, device, dtype, size)
 
     return inner
@@ -3746,9 +3745,9 @@ def empty_strided(
     # explicitly set ranges to zeros in order to make a NopKernelSchedulerNode
     buffer.data = dataclasses.replace(buffer.data, ranges=[0] * len(size))
     assert isinstance(buffer, ir.ComputedBuffer)
-    size = [sympy.expand(s) for s in size]
+    size = [fast_expand(s) for s in size]
     stride = (
-        [sympy.expand(s) for s in stride]
+        [fast_expand(s) for s in stride]
         if stride
         else ir.FlexibleLayout.contiguous_strides(size)
     )
@@ -4703,7 +4702,7 @@ def constant_pad_nd(x, padding, fill_value=0):
     mask_sizes = []
     for (low, high), size in zip(bounds, sizes[n:]):
         mask_sizes.append(size)
-        output_size.append(sympy.expand(size + low + high))
+        output_size.append(fast_expand(size + low + high))
     assert len(output_size) == len(sizes)
     fill_value = dtype_to_type(x.get_dtype())(fill_value)
 
@@ -6319,7 +6318,7 @@ def _make_reduction_inner(
 
         # For argmax/argmin, return tuple with logical linear index if needed
         if should_compute_logical_index:
-            rindex = [sympy.expand(i) for i in reduction_index]
+            rindex = [fast_expand(i) for i in reduction_index]
 
             # Compute linear index in row-major order
             # For reduction_ranges = [4, 6]: linear_index = r0 * 6 + r1

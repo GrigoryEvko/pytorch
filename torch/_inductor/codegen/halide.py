@@ -21,6 +21,7 @@ from ...utils._sympy.functions import FloorDiv, ModularIndexing
 from ...utils._sympy.symbol import symbol_is_type, SymT
 from ...utils._sympy.value_ranges import ValueRanges
 from .. import config, ir
+from .._expr_fast import fast_expand
 from ..codecache import HalideCodeCache
 from ..ir import get_reduction_combine_fn
 from ..metrics import is_metric_table_enabled, log_kernel_metadata
@@ -991,7 +992,7 @@ class HalideKernel(SIMDKernel):
         offset = sympy.S.Zero
         split_expr = dict.fromkeys(symbols, sympy.S.Zero)
         split_failed: list[tuple[list[sympy.Symbol], sympy.Expr]] = []
-        index = sympy.expand(self.rename_indexing(index))
+        index = fast_expand(self.rename_indexing(index))
         for part in index.args if isinstance(index, sympy.Add) else [index]:
             part_vars = [v for v in part.free_symbols if v in split_expr]
             if len(part_vars) == 0:

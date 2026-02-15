@@ -87,6 +87,9 @@ def fast_expand(expr):
         return expr
     if isinstance(expr, sympy.Symbol):
         return expr
+    v = try_evaluate_int(expr)
+    if v is not None:
+        return sympy.Integer(v)
     if isinstance(expr, Identity):
         return fast_expand(expr.args[0])
     return sympy.expand(expr)
@@ -104,7 +107,7 @@ def fast_xreplace(expr, replacements):
         return replacements.get(expr, expr)
     if not expr.free_symbols & replacements.keys():
         return expr
-    return sympy.expand(expr).xreplace(replacements)
+    return fast_expand(expr).xreplace(replacements)
 
 
 # ---------------------------------------------------------------------------

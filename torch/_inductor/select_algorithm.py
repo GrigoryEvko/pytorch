@@ -43,6 +43,7 @@ from torch.utils._ordered_set import OrderedSet
 
 from ..utils._sympy.functions import CeilDiv
 from . import config, ir
+from ._expr_fast import fast_expand
 from .autotune_process import (
     AsyncAutotuner,
     PrecompileThreadPool,
@@ -2122,7 +2123,7 @@ class TritonTemplate(KernelTemplate):
 
         extra_args = tuple(
             V.graph.sizevars.optimization_hint_with_override(
-                sympy.expand(e),
+                fast_expand(e),
                 hint_override=hint_override,
             )
             for e in result.kernel_args_sizevars_keys

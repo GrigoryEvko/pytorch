@@ -16,6 +16,7 @@ from torch.fx.experimental.symbolic_shapes import free_symbols, free_unbacked_sy
 from torch.utils._ordered_set import OrderedSet
 
 from ..utils._sympy.symbol import make_symbol, SymT
+from ._expr_fast import fast_expand
 from .codegen.common import index_prevent_reordering
 from .ops_handler import DefaultHandler
 from .utils import (
@@ -213,7 +214,7 @@ class MemoryDep(Dep):
                 reindex([add_var(x) for x in new_simplified_sizes]),
             )
         )
-        new_index = sympy_subs(sympy.expand(self.index), replacement)  # type: ignore[arg-type] # next PR
+        new_index = sympy_subs(fast_expand(self.index), replacement)  # type: ignore[arg-type] # next PR
 
         out = MemoryDep(
             self.name, new_index, tuple(var_ranges.keys()), tuple(var_ranges.values())
@@ -552,7 +553,7 @@ class _RecordLoadStoreInner(V.MockHandler):  # type: ignore[name-defined]
         # d0, d1, d2 could become d0, d2 -- which won't match d0, d1
         new_vars, add_var = var_builder(canonicalization_prefix())
         replacement = dict(zip(index_vars, reindex([add_var(x) for x in new_sizes])))
-        index = sympy_subs(sympy.expand(index), replacement)
+        index = sympy_subs(fast_expand(index), replacement)
 
         new_vars = [*new_vars.keys()]
         new_sizes = [*new_sizes]

@@ -77,6 +77,8 @@ from torch.fx.experimental.symbolic_shapes import (
     ShapeEnv,
 )
 
+from ._expr_fast import fast_expand
+
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence, ValuesView
@@ -456,7 +458,7 @@ def sympy_product(it: Iterable[sympy.Expr]) -> sympy.Expr:
 
 def sympy_dot(seq1: Sequence[sympy.Expr], seq2: Sequence[sympy.Expr]) -> sympy.Expr:
     assert len(seq1) == len(seq2)
-    return sympy.expand(sum(a * b for a, b in zip(seq1, seq2)))
+    return fast_expand(sum(a * b for a, b in zip(seq1, seq2)))
 
 
 def unique(it: Iterable[_T]) -> ValuesView[_T]:
