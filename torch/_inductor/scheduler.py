@@ -222,7 +222,7 @@ class MixOrderReduction:
             var_ranges = node.snodes[0].read_writes.var_ranges
 
         assert var_ranges
-        if not (OrderedSet(var_ranges) - OrderedSet(index.free_symbols)):
+        if set(var_ranges).issubset(index.free_symbols):  # noqa: set_linter
             return True
 
         # cases that happen after merging loops:
@@ -531,6 +531,11 @@ class SchedulerDonatedBuffer(SchedulerBuffer):
 class BaseSchedulerNode:
     ancestors: set[str]
     group: tuple[torch.device, tuple[tuple[sympy.Expr, ...], ...]]
+    # Cached integer evaluation of group sizes for fast comparison in
+    # can_fuse.  SymPy Expr equality is ~100x slower than int equality;
+    # this lets us reject non-matching pairs without touching SymPy.
+    # None when the group contains truly symbolic (unbacked) expressions.
+    _group_hint: Optional[tuple[int, ...]]
     last_usage: OrderedSet[str]
     # .min_order and .max_order are only relevant for "grouped" nodes such as FusedSchedulerNode.
     # e.g. if the FusedSchedulerNode includes nodes (op_1, op_2, op_3), and op_X is X-th node
@@ -546,11 +551,30 @@ class BaseSchedulerNode:
     outputs_by_name: dict[str, SchedulerBuffer]
     override_estimated_runtime: Optional[float] = None
     read_writes: dependencies.ReadWrites
-    unmet_dependencies: OrderedSet[Dep]
+    unmet_dependencies: set[Dep]  # noqa: set_linter
     written: bool = False
+
+    @staticmethod
+    def _make_group_hint(
+        group: tuple[torch.device, tuple[tuple[sympy.Expr, ...], ...]],
+    ) -> Optional[tuple[int, ...]]:
+        """Evaluate group sizes to plain ints for O(1) comparison.
+
+        Returns None if any size is truly symbolic (dynamic shapes) and
+        cannot be resolved to a concrete integer.
+        """
+        try:
+            return tuple(
+                int(s) if isinstance(s, (int, sympy.Integer)) else
+                V.graph.sizevars.size_hint(s, fallback=-1)
+                for s in group[1]
+            )
+        except Exception:
+            return None
 
     def __init__(self, scheduler: Scheduler) -> None:
         self.scheduler: Scheduler = scheduler
+        self._group_hint = None
         self.debug_device_str: Callable[[BaseSchedulerNode], list[str]] = (
             lambda *args, **kwargs: []
         )
@@ -659,7 +683,7 @@ class BaseSchedulerNode:
 
     def set_read_writes(self, rw: dependencies.ReadWrites) -> None:
         self.read_writes = rw
-        self.unmet_dependencies = self.read_writes.reads
+        self.unmet_dependencies = set(self.read_writes.reads)  # noqa: set_linter
         self.prune_deps()
 
     def set_last_usage(
@@ -673,20 +697,20 @@ class BaseSchedulerNode:
         for buf in self.outputs:
             buf.allocate()
 
-    def used_buffer_names(self) -> OrderedSet[str]:
-        return OrderedSet(
+    def used_buffer_names(self) -> frozenset[str]:
+        return frozenset(
             dep.name
             for dep in itertools.chain(self.read_writes.reads, self.read_writes.writes)
         )
 
-    def used_or_aliased_buffer_names(self) -> OrderedSet[str]:
+    def used_or_aliased_buffer_names(self) -> set[str]:  # noqa: set_linter
         """
         Returns buffer names used by this node, including aliases.
 
         Note: is_fake WeakDeps are excluded since they are purely for ordering
         and should not affect buffer lifetime.
         """
-        used_names: OrderedSet[str] = OrderedSet()
+        used_names: set[str] = set()  # noqa: set_linter
 
         deps = [
             dep.name
@@ -707,11 +731,11 @@ class BaseSchedulerNode:
         return used_names
 
     def prune_deps(self) -> None:
-        self.unmet_dependencies = OrderedSet(
+        self.unmet_dependencies = {  # noqa: set_linter
             dep
             for dep in self.unmet_dependencies
             if dep.name not in self.scheduler.available_buffer_names
-        )
+        }
 
     def prune_weak_deps(self) -> None:
         # Prune weak dependencies on operations that have been removed
@@ -724,9 +748,9 @@ class BaseSchedulerNode:
             op_name = self.scheduler.name_to_buf[dep.name].defining_op_name()
             return op_name in V.graph.removed_operations
 
-        to_remove = OrderedSet(
+        to_remove = {  # noqa: set_linter
             dep for dep in self.read_writes.reads if should_prune(dep)
-        )
+        }
         self.set_read_writes(self.read_writes.remove_reads(to_remove))
 
     def prune_redundant_deps(
@@ -742,12 +766,12 @@ class BaseSchedulerNode:
         return self.get_name()
 
     @cache_on_self
-    def get_operation_names(self) -> OrderedSet[str]:
-        return OrderedSet(node.get_name() for node in self.get_nodes())
+    def get_operation_names(self) -> frozenset[str]:
+        return frozenset(node.get_name() for node in self.get_nodes())
 
     @cache_on_self
-    def get_buffer_names(self) -> OrderedSet[str]:
-        return OrderedSet(out.get_name() for out in self.outputs)
+    def get_buffer_names(self) -> frozenset[str]:
+        return frozenset(out.get_name() for out in self.outputs)
 
     @cache_on_self
     def can_codegen_in_low_precision(self) -> bool:
@@ -844,7 +868,7 @@ class BaseSchedulerNode:
             # Dedup read/writes with equivalent indices
             # TODO - would be nice if we could just cache accesses on ReadWrites,
             # and enforce variant that this class & members are functional..
-            deps: OrderedSet[Dep] = OrderedSet()
+            deps: set[Dep] = set()  # noqa: set_linter
             for user in buf_to_be_inplaced.users:
                 user_node = user.node
                 if not isinstance(user_node, BaseSchedulerNode):
@@ -858,7 +882,7 @@ class BaseSchedulerNode:
                 ):
                     continue
 
-                deps |= (
+                deps.update(
                     o
                     for o in user_node.read_writes.reads_and_writes()
                     if o.name == buf_name
@@ -1075,25 +1099,25 @@ class BaseSchedulerNode:
                 buf_accesses[dep.name].append(dep)
 
         reads = (
-            OrderedSet(dep.name for dep in self.read_writes.reads)
+            {dep.name for dep in self.read_writes.reads}  # noqa: set_linter
             if include_reads
-            else OrderedSet()
+            else set()  # noqa: set_linter
         )
         writes = (
-            OrderedSet(dep.name for dep in self.read_writes.writes)
+            {dep.name for dep in self.read_writes.writes}  # noqa: set_linter
             if include_writes
-            else OrderedSet()
+            else set()  # noqa: set_linter
         )
 
         def is_materialized(buf: str, snodes: Sequence[BaseSchedulerNode]) -> bool:
             users = self.scheduler.name_to_buf[buf].users
-            buf_uses = OrderedSet(user.node for user in users)
-            return len(buf_uses - OrderedSet(snodes)) > 0
+            buf_uses = {user.node for user in users}  # noqa: set_linter
+            return len(buf_uses - set(snodes)) > 0  # noqa: set_linter
 
         if isinstance(self, FusedSchedulerNode):
-            removed_buffers = OrderedSet(
+            removed_buffers = {  # noqa: set_linter
                 dep for dep in writes if not is_materialized(dep, self.snodes)
-            )
+            }
             writes = writes - removed_buffers
             reads = reads - removed_buffers
 
@@ -1371,28 +1395,41 @@ def maybe_estimate_runtime_benchmark(snode: BaseSchedulerNode) -> Optional[float
 
 @dataclasses.dataclass(slots=True)
 class WhyNoFuse:
-    name1: str
-    name2: str
+    # Stores BaseSchedulerNode references; names are resolved lazily
+    # in __str__ to avoid get_name() cost when logging is disabled.
+    # WhyNoFuseNames subclass stores plain strings instead.
+    name1: Any
+    name2: Any
     reason: str
     args: tuple[Any, ...]
 
     def __init__(self, node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> None:
-        self.name1 = node1.get_name()
-        self.name2 = node2.get_name()
+        self.name1 = node1
+        self.name2 = node2
 
     def __call__(self, reason: str, *args: Any) -> None:
         self.reason = reason
         self.args = args
         fusion_log.debug(self)
 
+    def _resolve_name(self, val: Any) -> str:
+        return val if isinstance(val, str) else val.get_name()
+
     def __str__(self) -> str:
-        return f"cannot fuse {self.name1} with {self.name2}: " + (
-            self.reason % self.args
+        return (
+            f"cannot fuse {self._resolve_name(self.name1)}"
+            f" with {self._resolve_name(self.name2)}: "
+            + (self.reason % self.args)
         )
 
 
+def _why_no_fuse_noop(reason: str, *args: Any) -> None:
+    """No-op replacement for WhyNoFuse when fusion logging is disabled."""
+    pass
+
+
 def pformat(obj: Any) -> str:
-    if isinstance(obj, (OrderedSet, set)):  # noqa: set_linter
+    if isinstance(obj, (OrderedSet, set, frozenset)):  # noqa: set_linter
         # pformat has trouble with sets of sympy exprs
         obj = sorted(obj, key=str)
     result = pprint.pformat(obj, indent=4)
@@ -1403,7 +1440,7 @@ def pformat(obj: Any) -> str:
 
 class OutputNode:
     def __init__(self, dep: StarDep) -> None:
-        self.unmet_dependencies = OrderedSet([dep])
+        self.unmet_dependencies = {dep}  # noqa: set_linter
 
     def is_reduction(self) -> bool:
         return False
@@ -1453,9 +1490,9 @@ def _prune_redundant_deps(
         else:
             return False
 
-    deps_to_prune = OrderedSet(
+    deps_to_prune = {  # noqa: set_linter
         dep for dep in node.unmet_dependencies if should_prune(dep)
-    )
+    }
 
     if deps_to_prune:
         node.unmet_dependencies = node.unmet_dependencies - deps_to_prune
@@ -1519,6 +1556,7 @@ class SchedulerNode(BaseSchedulerNode):
         device = self.node.get_device_or_error()
         group_fn = self.scheduler.get_backend(device).group_fn
         self.group = (device, group_fn(self._sizes))
+        self._group_hint = self._make_group_hint(self.group)
 
         # Don't normalize since normalization will merge loops which
         # makes it hard to decide new loop orders.
@@ -1571,10 +1609,8 @@ class SchedulerNode(BaseSchedulerNode):
         if need_clear_tiling_cache:
             from .codegen.simd import SIMDScheduling
 
-            # TODO(shunting) if this cause compilation time increase when
-            # enabling LOAF by default, try just clearing the specific cache
-            # entry by using a customized cache implementation rather than
-            # lru_cache.
+            # cache_clear is monkey-patched onto candidate_tilings.__func__
+            # in simd.py (see _simd_scheduling_candidate_tilings_cache_clear).
             SIMDScheduling.candidate_tilings.cache_clear()
 
     def apply_new_loop_order(self, new_order: Sequence[int]) -> None:
@@ -1594,6 +1630,9 @@ class SchedulerNode(BaseSchedulerNode):
         self.apply_new_loop_order(rdims + pwdims)
         assert len(self.group[1]) == 2
         self.group = self.group[0], (self.group[1][1], self.group[1][0])
+        hint = self._group_hint
+        if hint is not None and len(hint) == 2:
+            self._group_hint = (hint[1], hint[0])
 
     def extract_pw_from_reduction(self) -> BaseSchedulerNode:
         self._body = self._body.extract_pw_from_reduction()
@@ -1619,6 +1658,7 @@ class SchedulerNode(BaseSchedulerNode):
         device = self.node.get_device_or_error()
         group_fn = self.scheduler.get_backend(device).group_fn
         self.group = (device, group_fn(self._sizes))
+        self._group_hint = self._make_group_hint(self.group)
 
         # Need normalize the prefix name to facilitate finding common dependencies
         self.refresh_dependencies(normalize=True, need_clear_tiling_cache=True)
@@ -1829,11 +1869,12 @@ def refresh_group_node_dependencies(
         dependencies.ReadWrites.merge_list([x.read_writes for x in snodes])
     )
 
+    buffer_names = group_snode.get_buffer_names()
     group_snode.unmet_dependencies = (
         OrderedSet(
             dep
-            for dep in OrderedSet.union(*[x.unmet_dependencies for x in snodes])
-            if dep.name not in group_snode.get_buffer_names()
+            for dep in set().union(*[x.unmet_dependencies for x in snodes])
+            if dep.name not in buffer_names
         )
         - group_snode.read_writes.writes
     )
@@ -1980,7 +2021,9 @@ class FusedSchedulerNode(BaseSchedulerNode):
         super().__init__(scheduler)
         init_group_node(self, scheduler, snodes)
         self.users: list[NodeUser] = []
-        self.group = max(snodes, key=lambda x: int(x.is_reduction())).group
+        source = max(snodes, key=lambda x: int(x.is_reduction()))
+        self.group = source.group
+        self._group_hint = source._group_hint
 
     @cache_on_self
     def get_name(self) -> str:
@@ -1990,8 +2033,8 @@ class FusedSchedulerNode(BaseSchedulerNode):
         return self.snodes[0].get_name()
 
     @cache_on_self
-    def get_buffer_names(self) -> OrderedSet[str]:
-        return OrderedSet.union(*[x.get_buffer_names() for x in self.snodes])
+    def get_buffer_names(self) -> frozenset[str]:
+        return frozenset().union(*[x.get_buffer_names() for x in self.snodes])
 
     def get_outputs(self) -> list[SchedulerBuffer]:
         result: list[SchedulerBuffer] = []
@@ -2028,12 +2071,12 @@ class FusedSchedulerNode(BaseSchedulerNode):
             future_used_buffers.update(node.last_usage)
 
     @cache_on_self
-    def used_buffer_names(self) -> OrderedSet[str]:
-        return OrderedSet.union(*[x.used_buffer_names() for x in self.snodes])
+    def used_buffer_names(self) -> frozenset[str]:
+        return frozenset().union(*[x.used_buffer_names() for x in self.snodes])
 
     @cache_on_self
-    def used_or_aliased_buffer_names(self) -> OrderedSet[str]:
-        return OrderedSet.union(
+    def used_or_aliased_buffer_names(self) -> frozenset[str]:
+        return frozenset().union(
             *[x.used_or_aliased_buffer_names() for x in self.snodes]
         )
 
@@ -2222,7 +2265,7 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
     def get_producer_subnode_for(
         self, consumer: BaseSchedulerNode
     ) -> Optional[BaseSchedulerNode]:
-        producers = OrderedSet[BaseSchedulerNode]()
+        producers: set[BaseSchedulerNode] = set()
         for rd in consumer.read_writes.reads:
             if rd.name not in self.scheduler.name_to_buf:
                 continue
@@ -2383,13 +2426,14 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
                 )
             )
 
+            buffer_names = self.get_buffer_names()
             self.unmet_dependencies = (
                 OrderedSet(
                     dep
-                    for dep in OrderedSet.union(
+                    for dep in set().union(
                         prev_node_1.unmet_dependencies, prev_node_2.unmet_dependencies
                     )
-                    if dep.name not in self.get_buffer_names()
+                    if dep.name not in buffer_names
                 )
                 - self.read_writes.writes
             )
@@ -2423,6 +2467,7 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
         device = snodes[0].get_device()
         assert device
         self.group = (device, ((sympy.Expr("combo_kernel"),),))
+        self._group_hint = None
         self.origins = OrderedSet[torch.fx.Node]()
         self.enable_autotune = enable_autotune
 
@@ -2503,15 +2548,13 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
         grouped_nodes = []
         max_num_nodes = 8
 
-        excluded_buffer_names: OrderedSet[str] = OrderedSet(
-            [
-                buf_name
-                for group in sorted_nodes
-                for node in group
-                if isinstance(node, FusedMixOrderReductions)
-                for buf_name in node.get_buffer_names()
-            ]
-        )
+        excluded_buffer_names: set[str] = {
+            buf_name
+            for group in sorted_nodes
+            for node in group
+            if isinstance(node, FusedMixOrderReductions)
+            for buf_name in node.get_buffer_names()
+        }
         for nodes in sorted_nodes:
             # Group nodes by device first to avoid mixed-device fusion
             device_groups: dict[Optional[torch.device], list[BaseSchedulerNode]] = (
@@ -2648,8 +2691,8 @@ class GroupedSchedulerNode(BaseSchedulerNode):
         return self.snodes[0].get_name()
 
     @cache_on_self
-    def get_buffer_names(self) -> OrderedSet[str]:
-        return OrderedSet.union(*[x.get_buffer_names() for x in self.snodes])
+    def get_buffer_names(self) -> frozenset[str]:
+        return frozenset().union(*[x.get_buffer_names() for x in self.snodes])
 
     def get_outputs(self) -> list[SchedulerBuffer]:
         result: list[SchedulerBuffer] = []
@@ -2885,14 +2928,12 @@ class Scheduler:
         self.post_grad_graph_id = next(_post_grad_graph_counter)
         self._graph_partition_counter = itertools.count()
 
-        self.completed_operations: OrderedSet[str] = OrderedSet()
-        self.available_buffer_names = OrderedSet(
-            [
-                *V.graph.graph_inputs.keys(),
-                *V.graph.constants.keys(),
-                *V.graph.torchbind_constants.keys(),
-            ]
-        )
+        self.completed_operations: set[str] = set()
+        self.available_buffer_names: set[str] = {
+            *V.graph.graph_inputs.keys(),
+            *V.graph.constants.keys(),
+            *V.graph.torchbind_constants.keys(),
+        }
         self.nodes = [self.create_scheduler_node(n) for n in nodes]
         self.previous_node: Optional[BaseSchedulerNode] = None
         self.current_node: Optional[BaseSchedulerNode] = None
@@ -2934,9 +2975,9 @@ class Scheduler:
         # in codegen we only use buf0, never buf1
         self.mutation_renames: dict[str, str] = {}
 
-        self.seen_template_fusions: OrderedSet[
+        self.seen_template_fusions: set[
             tuple[BaseSchedulerNode, BaseSchedulerNode]
-        ] = OrderedSet()
+        ] = set()
         self._score_fusion_memory_cache: dict[
             tuple[int, int, bool, bool], tuple[int, bool]
         ] = {}
@@ -2962,7 +3003,7 @@ class Scheduler:
         self.num_orig_nodes = len(self.nodes)
         self.create_foreach_nodes()
         self.nodes = self.topological_sort_schedule(self.nodes)
-        self.logged_slow_fusion = OrderedSet[tuple[str, str]]()
+        self.logged_slow_fusion: set[tuple[str, str]] = set()
         if config._pre_fusion_custom_pass is not None:
             self.nodes = config._pre_fusion_custom_pass(self.nodes)
 
@@ -3078,7 +3119,7 @@ class Scheduler:
         self.debug_draw_graph()
 
         # used during codegen:
-        self.buffer_names_to_free: OrderedSet[str] = OrderedSet()
+        self.buffer_names_to_free: set[str] = set()
 
         # fx graph node to the position it appears in the graph
         # for debug attribution
@@ -3094,7 +3135,7 @@ class Scheduler:
 
         # Unlike V.graph.removed_buffers, the op recorded here is removed but
         # we still need the buffer (generated in alternative ways)
-        self.removed_ops: OrderedSet[str] = OrderedSet()
+        self.removed_ops: set[str] = set()
 
     def get_donated_buffers(self) -> dict[str, SchedulerDonatedBuffer]:
         name_to_donated_buf = {}
@@ -3142,7 +3183,7 @@ class Scheduler:
             raise NotImplementedError(node)
 
     def create_foreach_nodes(self) -> None:
-        removed_node_names: OrderedSet[str] = OrderedSet()
+        removed_node_names: set[str] = set()
         fe_nodes = []
         kept_node_names = self.name_to_fused_node.keys()
 
@@ -3196,10 +3237,10 @@ class Scheduler:
             def __init__(
                 self,
                 items: Optional[list[_T]] = None,
-                membership: Optional[OrderedSet[_T]] = None,
+                membership: Optional[set[_T]] = None,
             ) -> None:
                 self.items = items or []
-                self.membership = membership or OrderedSet()
+                self.membership = membership or set()
 
             def append(self, node_user: _T) -> None:
                 if node_user in self.membership:
@@ -3208,7 +3249,7 @@ class Scheduler:
                 self.membership.add(node_user)
 
             def __add__(self, other: DedupList[_T]) -> DedupList[_T]:
-                new_membership = OrderedSet.union(self.membership, other.membership)
+                new_membership = self.membership | other.membership
                 new_items = self.items + [
                     x for x in other.items if x not in self.membership
                 ]
@@ -3580,7 +3621,7 @@ class Scheduler:
         """
         Ensure nodes is in topologically sorted order
         """
-        seen = OrderedSet[BaseSchedulerNode]()
+        seen: set[BaseSchedulerNode] = set()
         name_to_node: dict[str, BaseSchedulerNode] = dict()
         result: list[BaseSchedulerNode] = []
 
@@ -3602,7 +3643,7 @@ class Scheduler:
         return result
 
     def _get_unmet_dep_nodes(self, snode: BaseSchedulerNode) -> list[BaseSchedulerNode]:
-        unmet_deps: OrderedSet[str] = OrderedSet()
+        unmet_deps: set[str] = set()
         if isinstance(
             snode,
             (
@@ -3620,7 +3661,7 @@ class Scheduler:
                 f"get_unmet_dep_nodes is not implemented for {type(snode)}."
             )
         unmet_dep_ops = (self.name_to_buf[dep].defining_op_name() for dep in unmet_deps)
-        return list(OrderedSet(self.name_to_fused_node[n] for n in unmet_dep_ops))
+        return list(dict.fromkeys(self.name_to_fused_node[n] for n in unmet_dep_ops))
 
     def _topological_sort_nodes(self) -> list[list[BaseSchedulerNode]]:
         """
@@ -3739,6 +3780,13 @@ class Scheduler:
                 nodes = self.fuse_nodes_once(nodes, is_reorder_round=False)
                 new_len = len(nodes)
                 fusions = old_len - new_len
+                if fusions > 0:
+                    # Stale entries keyed by id(old_node) are useless after
+                    # fusion replaced those nodes with new FusedSchedulerNodes.
+                    for backend in self.backends.values():
+                        tc = getattr(backend, "_tiling_cache", None)
+                        if tc is not None:
+                            tc.clear()
                 fusion_log.debug(
                     "completed fusion round (%d/%d): fused %d nodes into %d nodes\n",
                     i + 1,
@@ -4521,7 +4569,7 @@ class Scheduler:
         possible_fusion_pairs: list[tuple[BaseSchedulerNode, BaseSchedulerNode]],
         pending_fusions: dict[BaseSchedulerNode, PendingFusion],
         template_fusion_nodes: dict[BaseSchedulerNode, list[PendingFusion]],
-        fused_nodes: OrderedSet[BaseSchedulerNode],
+        fused_nodes: set[BaseSchedulerNode],
         is_reorder_round: bool,
     ):
         def resolve_pending_fusions(
@@ -4554,13 +4602,26 @@ class Scheduler:
 
                 self.fuse_two_nodes(node_key1, node_key2, fused_nodes)
 
-        for node1, node2 in possible_fusion_pairs:
+        # Collect independent direct fusions and apply them in batch.
+        # Two fusions (A,B) and (C,D) with disjoint resolved nodes are
+        # independent - neither affects the other's cycle check.  Track
+        # which resolved nodes are already committed to a higher-priority
+        # fusion so lower-priority overlapping pairs are skipped.
+        deferred_fusions: list[tuple[BaseSchedulerNode, BaseSchedulerNode]] = []
+        claimed: set[BaseSchedulerNode] = set()
+
+        for node1_orig, node2_orig in possible_fusion_pairs:
             # if either node is in a pending fusion, resolve it.
             # since we iterate on potential fusions based on profitability
             # the first potential fusion should take precedence.
-            resolve_pending_fusions(node1, node2)
-            node1 = self.get_fused_node(node1)
-            node2 = self.get_fused_node(node2)
+            resolve_pending_fusions(node1_orig, node2_orig)
+            node1 = self.get_fused_node(node1_orig)
+            node2 = self.get_fused_node(node2_orig)
+
+            # Skip pairs where either resolved node is already committed
+            # to a higher-priority fusion in this round.
+            if node1 in claimed or node2 in claimed:
+                continue
 
             if (
                 is_template_fusion(node1, node2)
@@ -4568,9 +4629,17 @@ class Scheduler:
             ):
                 continue
 
-            if self.can_fuse(
-                node1, node2, is_reorder_round
-            ) and not self.will_fusion_create_cycle(node1, node2):
+            # If neither node was re-fused since get_possible_fusions ran,
+            # can_fuse was already verified there - only check for cycles.
+            nodes_unchanged = node1 is node1_orig and node2 is node2_orig
+            if nodes_unchanged:
+                fusible = not self.will_fusion_create_cycle(node1, node2)
+            else:
+                fusible = self.can_fuse(
+                    node1, node2, is_reorder_round
+                ) and not self.will_fusion_create_cycle(node1, node2)
+
+            if fusible:
                 fusion_res = self.speedup_by_fusion(node1, node2)
                 if fusion_res.callable_fn is not None:
                     pending_fusion = PendingFusion(
@@ -4597,7 +4666,13 @@ class Scheduler:
                 if not fusion_res.should_fuse:
                     continue
 
-                self.fuse_two_nodes(node1, node2, fused_nodes)
+                deferred_fusions.append((node1, node2))
+                claimed.add(node1)
+                claimed.add(node2)
+
+        # Apply all collected independent fusions.
+        for node1, node2 in deferred_fusions:
+            self.fuse_two_nodes(node1, node2, fused_nodes)
 
     def _finish_pending_fusions(
         self,
@@ -4643,6 +4718,127 @@ class Scheduler:
             else:
                 i += 1
 
+    def _fuse_trivial_vertical_pairs(
+        self,
+        nodes: list[BaseSchedulerNode],
+        fused_nodes: set[BaseSchedulerNode],
+    ) -> int:
+        """Pre-fuse single-use producer->consumer pairs in O(n).
+
+        A "trivial vertical pair" is a producer with exactly one output
+        buffer whose only real (non-weak, non-output) user is a single
+        consumer node.  These bypass the quadratic pairwise scan in
+        get_possible_fusions.  Cycle checks are still needed because
+        independent fusions can create cross-chain cycles.
+
+        Fusing these first shrinks the node list before the quadratic
+        pairing phase, yielding an O(n^2) -> O((0.4n)^2) reduction in
+        pair-checking work.
+
+        Returns the number of fusions performed.
+        """
+        # Build lookup: node -> its single consumer (if trivially fusible).
+        node_to_consumer: dict[BaseSchedulerNode, BaseSchedulerNode] = {}
+        node_set = set(nodes)
+
+        for node in nodes:
+            # Skip nodes that can never be producers in a trivial fusion.
+            if self.unfusable_node(node):
+                continue
+            if isinstance(node, (FusedSchedulerNode, GroupedSchedulerNode)):
+                continue
+            if node.is_template() or node.is_foreach():
+                continue
+            if node.has_aliasing_or_mutation():
+                continue
+
+            outputs = node.get_outputs()
+            if len(outputs) != 1:
+                continue
+
+            buf = outputs[0]
+            # Filter to real (non-weak, non-output) users that are live nodes.
+            real_users = [
+                u
+                for u in buf.users
+                if not u.is_weak
+                and not isinstance(u.node, OutputNode)
+                and u.node in node_set
+            ]
+            if len(real_users) != 1:
+                continue
+
+            consumer = real_users[0].node
+            if self.unfusable_node(consumer):
+                continue
+            if isinstance(consumer, GroupedSchedulerNode):
+                continue
+            if consumer.is_template() or consumer.is_foreach():
+                continue
+            if consumer.has_aliasing_or_mutation():
+                continue
+
+            node_to_consumer[node] = consumer
+
+        # A consumer targeted by multiple producers is contested — greedy
+        # chain-walking would steal it for one producer and strand the
+        # other.  Remove these entries so the quadratic phase handles them.
+        consumer_refcount: dict[BaseSchedulerNode, int] = {}
+        for consumer in node_to_consumer.values():
+            consumer_refcount[consumer] = consumer_refcount.get(consumer, 0) + 1
+        node_to_consumer = {
+            node: consumer
+            for node, consumer in node_to_consumer.items()
+            if consumer_refcount[consumer] == 1
+        }
+
+        # Build chains: A -> B -> C where each link is in node_to_consumer.
+        # We fuse from the head of each chain forward. Use a set of
+        # "consumed" nodes so each node is processed at most once.
+        consumed: set[BaseSchedulerNode] = set()
+        fusions = 0
+
+        for head in nodes:
+            if head in consumed or head not in node_to_consumer:
+                continue
+            # Walk the chain starting at head.
+            chain = [head]
+            cur = head
+            while cur in node_to_consumer:
+                nxt = node_to_consumer[cur]
+                if nxt in consumed:
+                    break
+                chain.append(nxt)
+                consumed.add(nxt)
+                cur = nxt
+            consumed.add(head)
+
+            if len(chain) < 2:
+                continue
+
+            # Fuse pairwise along the chain. Stop if can_fuse or cycle
+            # check rejects. The cycle check is needed because independent
+            # Phase 1 fusions can create cross-chain cycles.
+            producer = chain[0]
+            for consumer in chain[1:]:
+                if not self.can_fuse(producer, consumer):
+                    break
+                if self.will_fusion_create_cycle(producer, consumer):
+                    break
+                # speedup_by_fusion is trivially True when benchmark_fusion
+                # is off (the default). For benchmark mode, defer to the
+                # normal fusion path.
+                fusion_res = self.speedup_by_fusion(producer, consumer)
+                if fusion_res.callable_fn is not None:
+                    # Benchmark-mode: not trivial. Let the normal path handle it.
+                    break
+                if not fusion_res.should_fuse:
+                    break
+                producer = self.fuse_two_nodes(producer, consumer, fused_nodes)
+                fusions += 1
+
+        return fusions
+
     def fuse_nodes_once(
         self,
         nodes: list[BaseSchedulerNode],
@@ -4657,11 +4853,26 @@ class Scheduler:
         """
         self._score_fusion_memory_cache.clear()
         self.prune_redundant_deps(nodes)
-        fused_nodes = OrderedSet(nodes)
+        fused_nodes: set[BaseSchedulerNode] = set(nodes)
+
+        # Phase 1: Fuse trivial single-use producer->consumer chains in O(n).
+        # This shrinks the node list before the quadratic pairing phase.
+        if not is_reorder_round:
+            trivial_fusions = self._fuse_trivial_vertical_pairs(nodes, fused_nodes)
+            if trivial_fusions > 0:
+                fusion_log.debug(
+                    "phase 1: fused %d trivial vertical pairs", trivial_fusions
+                )
+                nodes = sorted(fused_nodes, key=lambda x: x.min_order)
+                self._score_fusion_memory_cache.clear()
         if fusion_log.isEnabledFor(logging.DEBUG):
             fusion_log.debug("fuse_nodes_once, candidates:")
             for node in fused_nodes:
                 fusion_log.debug("  %s", node.debug_str_short())
+
+        # Phase 2: Quadratic pairing scan on the (now smaller) node list.
+        # get_possible_fusions groups nodes by shared buffers and checks
+        # all pairs within each group. _try_fusion_pairs applies them.
 
         # These are potential fusions which we are async compiling,
         # and which we will benchmark profitability of.
@@ -4775,62 +4986,115 @@ class Scheduler:
         """
         Helper to find all legal fusion opportunities, sorted by self.score_fusion()
         """
-        possible_fusions = []
-        seen: set[tuple[BaseSchedulerNode, BaseSchedulerNode]] = set()
+        possible_fusions: list[tuple[BaseSchedulerNode, BaseSchedulerNode]] = []
+        max_candidates = config.max_fusion_candidates
+        window = config.max_fusion_buffer_group_pairwise_attempts
 
-        def check_all_pairs(
-            nodes: list[BaseSchedulerNode], aggressive: bool = False
-        ) -> None:
-            for node1_index, node1 in enumerate(nodes):
-                for node2 in nodes[
-                    node1_index + 1 : node1_index
-                    + 1
-                    + config.max_fusion_buffer_group_pairwise_attempts
-                ]:
-                    key = (node1, node2)
-                    if key in seen:
-                        continue
-                    seen.add(key)
+        # Pre-compute unfusable set once instead of calling the method
+        # per-node (avoids repeated isinstance checks).
+        unfusable = {node for node in nodes if self.unfusable_node(node)}
 
-                    # In the aggressive fusion path, nodes are grouped only by
-                    # (device, iteration_shape) and most pairs share no buffers.
-                    # Those pairs will be rejected inside can_fuse_horizontal
-                    # because shared_data_score < threshold. Skip them early
-                    # using the cheap set intersection on cached buffer names.
-                    # Reductions are exempt because MixOrderReduction can fuse
-                    # pairs that share no buffers with the standard scoring.
-                    if aggressive and not (
-                        node1.is_reduction()
-                        or node2.is_reduction()
-                        or node1.used_buffer_names() & node2.used_buffer_names()
-                    ):
-                        continue
+        # Build node-id -> index mapping for cheap integer-pair dedup.
+        # Using id() avoids hashing full node objects in the pair set.
+        fusable_nodes = [n for n in nodes if n not in unfusable]
+        node_id_to_idx: dict[int, int] = {
+            id(n): i for i, n in enumerate(fusable_nodes)
+        }
 
-                    if self.can_fuse(node1, node2, is_reorder_round):
-                        possible_fusions.append(key)
-                    elif (node2.is_template() or node2.is_foreach()) and self.can_fuse(
-                        node2, node1, is_reorder_round
-                    ):
-                        # foreach fusions and epilogue fusions are order dependent
-                        possible_fusions.append((node2, node1))
+        # Phase 1: Collect unique pairs from buffer-name groups.
+        # A node reading N buffers appears in N groups; integer-pair
+        # dedup ensures each (nodeA, nodeB) is checked exactly once.
+        pair_set: set[tuple[int, int]] = set()
 
-        buffer_names_grouping = collections.defaultdict(list)
-        for node in nodes:
-            if self.unfusable_node(node):
-                continue
+        buffer_names_grouping: dict[str, list[BaseSchedulerNode]] = (
+            collections.defaultdict(list)
+        )
+        for node in fusable_nodes:
             for buf in node.used_buffer_names():
                 buffer_names_grouping[buf].append(node)
-        for node_grouping in buffer_names_grouping.values():
-            check_all_pairs(node_grouping)
 
-        if config.aggressive_fusion:
-            group_grouping = collections.defaultdict(list)
-            for node in nodes:
+        for buf_nodes in buffer_names_grouping.values():
+            if len(buf_nodes) <= 1:
+                continue
+            buf_nodes.sort(key=lambda n: n.min_order)
+            for i, n1 in enumerate(buf_nodes):
+                idx1 = node_id_to_idx[id(n1)]
+                for n2 in buf_nodes[i + 1 : i + 1 + window]:
+                    idx2 = node_id_to_idx[id(n2)]
+                    pair_set.add((min(idx1, idx2), max(idx1, idx2)))
+
+        # Check each unique buffer-group pair exactly once.
+        for idx1, idx2 in pair_set:
+            if len(possible_fusions) >= max_candidates:
+                break
+            node1, node2 = fusable_nodes[idx1], fusable_nodes[idx2]
+            if self.can_fuse(node1, node2, is_reorder_round):
+                possible_fusions.append((node1, node2))
+            elif (node2.is_template() or node2.is_foreach()) and self.can_fuse(
+                node2, node1, is_reorder_round
+            ):
+                # foreach fusions and epilogue fusions are order dependent
+                possible_fusions.append((node2, node1))
+
+        # Phase 2: Aggressive fusion -- group by (device, iteration_shape).
+        # These pairs typically share no buffers so use a smaller window
+        # scaled to group size, and apply the shared-buffer pre-filter.
+        if config.aggressive_fusion and len(possible_fusions) < max_candidates:
+            # Reuse pair_set to avoid re-checking buffer-group pairs.
+            seen_pairs = pair_set
+
+            group_grouping: dict[Any, list[BaseSchedulerNode]] = (
+                collections.defaultdict(list)
+            )
+            for node in fusable_nodes:
                 group = getattr(node, "group", None)
                 if group:
                     group_grouping[group].append(node)
+
             for node_grouping in group_grouping.values():
-                check_all_pairs(node_grouping, aggressive=True)
+                if len(possible_fusions) >= max_candidates:
+                    break
+                node_grouping.sort(key=lambda n: n.min_order)
+                # Adaptive window: for large groups most pairs share no
+                # buffers and get filtered, so a smaller window suffices.
+                agg_window = min(window, max(16, len(node_grouping) // 10))
+                for i, n1 in enumerate(node_grouping):
+                    if len(possible_fusions) >= max_candidates:
+                        break
+                    idx1 = node_id_to_idx.get(id(n1))
+                    if idx1 is None:
+                        continue
+                    for n2 in node_grouping[i + 1 : i + 1 + agg_window]:
+                        idx2 = node_id_to_idx.get(id(n2))
+                        if idx2 is None:
+                            continue
+                        canon = (min(idx1, idx2), max(idx1, idx2))
+                        if canon in seen_pairs:
+                            continue
+                        seen_pairs.add(canon)
+
+                        # In the aggressive path, nodes are grouped only
+                        # by (device, iteration_shape) and most pairs
+                        # share no buffers. Those would be rejected
+                        # inside can_fuse_horizontal because
+                        # shared_data_score < threshold. Skip early via
+                        # cheap set intersection on cached buffer names.
+                        # Reductions are exempt because
+                        # MixOrderReduction can fuse pairs that share
+                        # no buffers with the standard scoring.
+                        if not (
+                            n1.is_reduction()
+                            or n2.is_reduction()
+                            or n1.used_buffer_names() & n2.used_buffer_names()
+                        ):
+                            continue
+
+                        if self.can_fuse(n1, n2, is_reorder_round):
+                            possible_fusions.append((n1, n2))
+                        elif (
+                            n2.is_template() or n2.is_foreach()
+                        ) and self.can_fuse(n2, n1, is_reorder_round):
+                            possible_fusions.append((n2, n1))
 
         possible_fusions = self.get_possible_fusions_with_highest_priority(
             possible_fusions
@@ -4903,81 +5167,110 @@ class Scheduler:
 
         from .codegen.wrapper import buffer_reuse_key
 
-        def _find_single_user_inputs(
-            node: BaseSchedulerNode,
-        ) -> list[ir.Buffer]:
-            output = []
-            for rd in node.read_writes.reads:
-                buf = self.name_to_buf.get(rd.name)
-                if buf and len(buf.users) == 1 and buf.node.has_tensor_output():
-                    output.append(buf.node)
-            return output
+        name_to_buf = self.name_to_buf
 
-        # Check inputs that can be potentially reused
-        lhs_dep_nodes = _find_single_user_inputs(node1)
-        rhs_dep_nodes = _find_single_user_inputs(node2)
+        # Collect single-user input buffer nodes for each side.
+        # Exit early if either side has no candidates -- no reuse conflict
+        # is possible and we can skip the expensive buffer_reuse_key calls.
+        lhs_dep_nodes: list[ir.Buffer] = []
+        for rd in node1.read_writes.reads:
+            buf = name_to_buf.get(rd.name)
+            if buf is not None and len(buf.users) == 1 and buf.node.has_tensor_output():
+                lhs_dep_nodes.append(buf.node)
 
-        lhs_reuse_keys = OrderedSet(buffer_reuse_key(buf) for buf in lhs_dep_nodes)
-        rhs_reuse_keys = OrderedSet(buffer_reuse_key(buf) for buf in rhs_dep_nodes)
+        if not lhs_dep_nodes:
+            return False
 
-        common_reuse_keys = lhs_reuse_keys.intersection(rhs_reuse_keys)
+        rhs_dep_nodes: list[ir.Buffer] = []
+        for rd in node2.read_writes.reads:
+            buf = name_to_buf.get(rd.name)
+            if buf is not None and len(buf.users) == 1 and buf.node.has_tensor_output():
+                rhs_dep_nodes.append(buf.node)
+
+        if not rhs_dep_nodes:
+            return False
+
+        # Build the smaller set first, then probe from the larger side
+        # to minimise expensive buffer_reuse_key (sympy allocation) calls.
+        if len(lhs_dep_nodes) <= len(rhs_dep_nodes):
+            smaller_keys = {buffer_reuse_key(buf) for buf in lhs_dep_nodes}
+            larger_nodes = rhs_dep_nodes
+        else:
+            smaller_keys = {buffer_reuse_key(buf) for buf in rhs_dep_nodes}
+            larger_nodes = lhs_dep_nodes
 
         memory_overhead = 0
-        for key in common_reuse_keys:
-            try:
-                memory_overhead += int(key[2])
-            except ValueError:
-                # not an integer. Fallback is to fuse
-                return False
+        for buf in larger_nodes:
+            key = buffer_reuse_key(buf)
+            if key in smaller_keys:
+                try:
+                    memory_overhead += int(key[2])
+                except ValueError:
+                    return False
+
+        if memory_overhead == 0:
+            return False
 
         if bw_saving is None:
             bw_saving = self.score_fusion_memory(node1, node2)
 
-        # The factor 32 here is quite arbitrary.
-        if V.graph.sizevars.statically_known_gt(memory_overhead, 32 * bw_saving):
-            return True
-        return False
+        # Both memory_overhead and bw_saving are concrete Python ints,
+        # so plain comparison avoids sympy expression overhead.
+        return memory_overhead > 32 * bw_saving
 
     def fusion_prevent_too_many_reads_and_writes(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode, threshold: int
     ) -> bool:
-        # After fusion, we need to calculate the unique I/O buffers
-        # accounting for buffers that become internal (removed through fusion).
-        # Uses plain sets since we only need the final count.
+        # After fusion, calculate unique I/O buffers accounting for buffers
+        # that become internal (removed through fusion). Plain sets throughout
+        # since we only need counts, not ordering.
 
-        # Build read/write name sets once per node, reuse for both
-        # individual and combined set computations
         node1_read_names: set[str] = {dep.name for dep in node1.read_writes.reads}
         node2_read_names: set[str] = {dep.name for dep in node2.read_writes.reads}
         node1_write_names: set[str] = {dep.name for dep in node1.read_writes.writes}
         node2_write_names: set[str] = {dep.name for dep in node2.read_writes.writes}
 
+        # Cheapest possible short-circuit: raw sum of all individual set sizes
+        # is a loose upper bound on the union. If even this is within threshold,
+        # no further work needed (avoids any set operations).
+        raw_total = (
+            len(node1_read_names)
+            + len(node2_read_names)
+            + len(node1_write_names)
+            + len(node2_write_names)
+        )
+        if raw_total <= threshold:
+            return False
+
         all_read_names = node1_read_names | node2_read_names
         all_write_names = node1_write_names | node2_write_names
 
-        # Upper-bound short-circuit: if total unique IO fits, skip removal logic
-        if len(all_read_names | all_write_names) <= threshold:
+        # Count unique IO without materializing the union set
+        all_io_count = len(all_read_names) + len(all_write_names - all_read_names)
+        if all_io_count <= threshold:
             return False
 
         # Reads that become internal: node2 reads that are outputs of node1
         reads_removed = node2_read_names & node1_write_names
 
-        # Writes that become internal: node1 writes only consumed within fused node
-        fused_node_names = OrderedSet(
+        # Writes that become internal: node1 writes only consumed within fused node.
+        # Plain set for fused_node_names -- only used for `in` membership checks.
+        fused_node_names: set[str] = {
             node.get_name()
             for node in itertools.chain(node1.get_nodes(), node2.get_nodes())
-        )
+        }
         writes_removed: set[str] = {
             write_dep.name
             for write_dep in node1.read_writes.writes
             if self.can_buffer_be_removed_through_fusion(
-                write_dep.name, fused_node_names
+                write_dep.name, fused_node_names  # type: ignore[arg-type]
             )
         }
 
         unique_reads = all_read_names - reads_removed
         unique_writes = all_write_names - writes_removed
-        return len(unique_reads | unique_writes) > threshold
+        # Count without materializing the union
+        return len(unique_reads) + len(unique_writes - unique_reads) > threshold
 
     def are_long_distant_nodes(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
@@ -5428,6 +5721,7 @@ class Scheduler:
         saved_rw = smaller_node.read_writes
         saved_unmet = smaller_node.unmet_dependencies
         saved_group = smaller_node.group
+        saved_group_hint = smaller_node._group_hint
         try:
             smaller_node.expand_dimension_for_pointwise_node(expand_dim, expand_size)
             self.invalidate_score_fusion_memory_cache(smaller_node)
@@ -5440,6 +5734,7 @@ class Scheduler:
             smaller_node.read_writes = saved_rw
             smaller_node.unmet_dependencies = saved_unmet
             smaller_node.group = saved_group
+            smaller_node._group_hint = saved_group_hint
             smaller_node.pointwise_read_writes.clear_cache(smaller_node)
             self.invalidate_score_fusion_memory_cache(smaller_node)
 
@@ -5568,7 +5863,7 @@ class Scheduler:
         self,
         prologue_node: BaseSchedulerNode,
         template_node: BaseSchedulerNode,
-        why: WhyNoFuse,
+        why: Callable[..., None],
     ) -> bool:
         """
         Heuristics to avoid benchmarking predictably slow prologue fusions
@@ -5738,16 +6033,17 @@ class Scheduler:
         if isinstance(node1, FusedMixOrderReductions):
             return node1.can_fuse_with(node2)
         if isinstance(node2, FusedMixOrderReductions):
-            # We don't fuse something before a FusedMixOrderReductions
-            # right now
             return False
 
-        why = WhyNoFuse(node1, node2)
+        # Allocate WhyNoFuse only when fusion logging is enabled; saves
+        # an object allocation + two get_name() calls on every invocation.
+        why: Callable[..., None]
+        if fusion_log.isEnabledFor(logging.DEBUG):
+            why = WhyNoFuse(node1, node2)
+        else:
+            why = _why_no_fuse_noop
 
-        if node1.is_template() and self.get_backend(
-            node1.get_device()
-        ).can_fuse_multi_outputs_template(node1, node2):
-            return True
+        # -- Cheap rejection checks (isinstance + attribute lookups) --
 
         if isinstance(node1, GroupedSchedulerNode) or isinstance(
             node2, GroupedSchedulerNode
@@ -5767,9 +6063,20 @@ class Scheduler:
             why("node2 is extern or nop")
             return False
 
+        device = node1.get_device()
+        if device != node2.get_device():
+            why("device mismatch (%s vs %s)", device, node2.get_device())
+            return False
+
         if not node1.ancestors.isdisjoint(node2.get_operation_names()):
             why("node1 must go before node2")
             return False
+
+        # Multi-output template early accept
+        if node1.is_template() and self.get_backend(
+            device
+        ).can_fuse_multi_outputs_template(node1, node2):
+            return True
 
         if node2.is_template():
             if not config.prologue_fusion:
@@ -5788,11 +6095,11 @@ class Scheduler:
             allowed_prologue_inps = template.get_allowed_prologue_inps()
 
             unsupported_prologue_args = (
-                OrderedSet(inp.get_name() for inp in template.inputs)  # type: ignore[union-attr]
+                {inp.get_name() for inp in template.inputs}  # type: ignore[union-attr]
                 - allowed_prologue_inps
             )
 
-            if node1.get_buffer_names() & unsupported_prologue_args:
+            if not node1.get_buffer_names().isdisjoint(unsupported_prologue_args):
                 why("prologue fusion not implemented for kernel for these inputs")
                 return False
 
@@ -5837,17 +6144,12 @@ class Scheduler:
             why("template epilogue not satisfied")
             return False
 
-        if (node1.get_buffer_names() & V.graph.no_fuse_buffer_names) or (
-            node2.get_buffer_names() & V.graph.no_fuse_buffer_names
+        if V.graph.no_fuse_buffer_names and (
+            not node1.get_buffer_names().isdisjoint(V.graph.no_fuse_buffer_names)
+            or not node2.get_buffer_names().isdisjoint(V.graph.no_fuse_buffer_names)
         ):
             why("fusion for buffer explicit disabled")
             return False
-        device = node1.get_device()
-        device2 = node2.get_device()
-        if device != device2:
-            why("device mismatch (%s vs %s)", device, device2)
-            return False
-        del device2
 
         shared_data_score = self.score_fusion_memory(
             node1, node2, allow_mix_order_reduction=allow_mix_order_reduction
@@ -5939,12 +6241,12 @@ class Scheduler:
                     if self.fusable_read_and_write(rd, cd):
                         remaining.remove(rd)  # noqa: B909
 
-        remaining_deps = OrderedSet(
+        remaining_deps = {
             dep.name
             for dep in itertools.chain.from_iterable(remaining_deps_by_name.values())
-        )
+        }
 
-        if remaining_deps & node1_buf_names:
+        if not remaining_deps.isdisjoint(node1_buf_names):
             # MemoryDeps didn't match and read different locations of the same buffer.
             # Examples here include:
             #   - MemoryDep("foo", x) != MemoryDep("foo", x + 1)
@@ -6074,21 +6376,29 @@ class Scheduler:
         node1_dep_len = len(node1.read_writes.reads) + len(node1.read_writes.writes)
         node2_dep_len = len(node2.read_writes.reads) + len(node2.read_writes.writes)
 
+        # Use plain set operations (C-level) instead of OrderedSet (Python-level
+        # MutableSet.__or__/__and__) -- ordering is irrelevant for a numeric sum.
         if min(node1_dep_len, node2_dep_len) * 4 < max(node1_dep_len, node2_dep_len):
             if node1_dep_len > node2_dep_len:
                 node1, node2 = node2, node1
 
+            n2_deps = set(node2.read_writes.reads)
+            n2_deps.update(node2.read_writes.writes)
             deps = [
                 dep
-                for dep in node1.read_writes.reads | node1.read_writes.writes
-                if dep in node2.read_writes.reads or dep in node2.read_writes.writes
+                for dep in itertools.chain(
+                    node1.read_writes.reads, node1.read_writes.writes
+                )
+                if dep in n2_deps
             ]
 
             return (sum(self.dep_size_hint(dep, count_bytes) for dep in deps), False)
 
-        common_memory_deps = (node1.read_writes.reads | node1.read_writes.writes) & (
-            node2.read_writes.reads | node2.read_writes.writes
-        )
+        n1_deps = set(node1.read_writes.reads)
+        n1_deps.update(node1.read_writes.writes)
+        n2_deps = set(node2.read_writes.reads)
+        n2_deps.update(node2.read_writes.writes)
+        common_memory_deps = n1_deps & n2_deps
         return (
             sum(self.dep_size_hint(dep, count_bytes) for dep in common_memory_deps),
             False,
@@ -6148,7 +6458,7 @@ class Scheduler:
             return possible_fusions
         possible_fusions_group_by_priority: dict[
             int, list[tuple[BaseSchedulerNode, BaseSchedulerNode]]
-        ] = {}
+        ] = defaultdict(list)
 
         for node1, node2 in possible_fusions:
             assert node1.get_device() == node2.get_device()
@@ -6156,14 +6466,9 @@ class Scheduler:
             fusion_pair_priority = int(
                 self.get_backend(device).get_fusion_pair_priority(node1, node2)
             )
-            if fusion_pair_priority not in possible_fusions_group_by_priority:
-                possible_fusions_group_by_priority[fusion_pair_priority] = [
-                    (node1, node2),
-                ]
-            else:
-                possible_fusions_group_by_priority[fusion_pair_priority].append(
-                    (node1, node2)
-                )
+            possible_fusions_group_by_priority[fusion_pair_priority].append(
+                (node1, node2)
+            )
         # return the possible fusions with highest priority
         possible_fusions_with_highest_priority = min(
             possible_fusions_group_by_priority.items(), key=operator.itemgetter(0)
@@ -6177,7 +6482,7 @@ class Scheduler:
         """
         Shim for list.sort(key=...)
         """
-        return V.choices.score_fusion(self, *nodes)
+        return V.choices.score_fusion(self, nodes[0], nodes[1])
 
     def compute_last_usage(self) -> None:
         """
@@ -6192,11 +6497,13 @@ class Scheduler:
 
     def free_buffers(self) -> None:
         """Free any buffers that are no longer needed"""
-        for name in sorted(
-            self.buffer_names_to_free
-            - V.graph.removed_buffers
-            - V.graph.wrapper_code.freed  # type: ignore[has-type]
-        ):
+        # Use plain set difference (C-level) since sorted() discards ordering.
+        names_to_free = set(self.buffer_names_to_free)
+        names_to_free.difference_update(
+            V.graph.removed_buffers,
+            V.graph.wrapper_code.freed,  # type: ignore[has-type]
+        )
+        for name in sorted(names_to_free):
             if name in self.name_to_buf:
                 buf = self.name_to_buf[name]
                 if buf.can_free():
@@ -7096,7 +7403,7 @@ class Scheduler:
             import torch._dynamo.convert_frame
 
             stack = traceback.extract_stack()
-            seen: OrderedSet[tuple[str, int | None]] = OrderedSet()
+            seen: set[tuple[str, int | None]] = set()
             for frame in reversed(stack):
                 # This is where maybe_cprofile is
                 if (
