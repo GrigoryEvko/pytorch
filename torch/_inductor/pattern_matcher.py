@@ -580,7 +580,7 @@ class _TargetExpr(PatternExpr):
         if self.users is MULTIPLE:
             comma_users = ", MULTIPLE"
         elif self.users != 1:
-            comma_users = f", {self.users})"
+            comma_users = f", {self.users}"
         else:
             comma_users = ""
         return f"{self.__class__.__name__}({self.fns_repr()}{comma_users})"

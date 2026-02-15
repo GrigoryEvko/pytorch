@@ -383,7 +383,7 @@ def _get_tensor_meta(node: fx.Node) -> Optional[dict[str, Any]]:
         return None
 
     val = node.meta["val"]
-    if not isinstance(val, (torch.Tensor, type(val))) or not hasattr(val, "shape"):
+    if not isinstance(val, torch.Tensor):
         return None
 
     return {
