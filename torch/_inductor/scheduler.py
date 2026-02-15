@@ -5176,19 +5176,12 @@ class Scheduler:
         Finds whether there's a path from node1 to node2 (or vice-versa)
         caused indirectly by other fusions.
         """
-        # C++ fast path: delegate to AncestorIndex.would_create_cycle when
-        # the C++ ancestor index is available and all op names resolve to IDs.
-        # The C++ path uses dense bitset DFS which is significantly faster for
-        # large graphs with many fused intermediate nodes.
-        ancestor_index = getattr(self, "_ancestor_index", None)
-        if ancestor_index is not None:
-            result = self._will_fusion_create_cycle_cpp(
-                node1, node2, ancestor_index
-            )
-            if result is not None:
-                if result:
-                    WhyNoFuse(node1, node2)("will create cycle")
-                return result
+        # NOTE: C++ AncestorIndex.would_create_cycle exists but is currently
+        # disabled here.  Per-call marshalling of fused-node DynBitsets through
+        # pybind11 is 10-20x slower than the Python DFS fallback.  The C++ path
+        # remains useful for compute_ancestors (3-18x win) which amortizes the
+        # single pybind call.  Re-enable once fused-node state is cached in C++
+        # (see _will_fusion_create_cycle_cpp for the bridge code).
 
         # Python fallback
         visited: set[FusedSchedulerNode] = set()
