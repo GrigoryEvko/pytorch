@@ -380,6 +380,17 @@ class SizeVarAllocator:
         """
         Returns a bool indicating if it is sound to optimize as if left and right are equal.
         """
+        if left is right:
+            return True
+        if isinstance(left, (int, sympy.Integer)) and isinstance(
+            right, (int, sympy.Integer)
+        ):
+            return int(left) == int(right)
+        # Resolve replacements before constructing sympy.Eq (~10us)
+        left = self.simplify(left)
+        right = self.simplify(right)
+        if left is right:
+            return True
         if isinstance(left, (int, sympy.Integer)) and isinstance(
             right, (int, sympy.Integer)
         ):
@@ -400,6 +411,16 @@ class SizeVarAllocator:
         """
         Returns a bool indicating if it is sound to optimize as if left is less than or equal to right.
         """
+        if left is right:
+            return True
+        if isinstance(left, (int, sympy.Integer)) and isinstance(
+            right, (int, sympy.Integer)
+        ):
+            return int(left) <= int(right)
+        left = self.simplify(left)
+        right = self.simplify(right)
+        if left is right:
+            return True
         if isinstance(left, (int, sympy.Integer)) and isinstance(
             right, (int, sympy.Integer)
         ):
@@ -410,6 +431,16 @@ class SizeVarAllocator:
         """
         Returns a bool indicating if it is sound to optimize as if left is greater than or equal to right.
         """
+        if left is right:
+            return True
+        if isinstance(left, (int, sympy.Integer)) and isinstance(
+            right, (int, sympy.Integer)
+        ):
+            return int(left) >= int(right)
+        left = self.simplify(left)
+        right = self.simplify(right)
+        if left is right:
+            return True
         if isinstance(left, (int, sympy.Integer)) and isinstance(
             right, (int, sympy.Integer)
         ):
@@ -420,6 +451,16 @@ class SizeVarAllocator:
         """
         Returns a bool indicating if it is sound to optimize as if left is less than right.
         """
+        if left is right:
+            return False
+        if isinstance(left, (int, sympy.Integer)) and isinstance(
+            right, (int, sympy.Integer)
+        ):
+            return int(left) < int(right)
+        left = self.simplify(left)
+        right = self.simplify(right)
+        if left is right:
+            return False
         if isinstance(left, (int, sympy.Integer)) and isinstance(
             right, (int, sympy.Integer)
         ):
@@ -430,6 +471,16 @@ class SizeVarAllocator:
         """
         Returns a bool indicating if it is sound to optimize as if left is greater than right.
         """
+        if left is right:
+            return False
+        if isinstance(left, (int, sympy.Integer)) and isinstance(
+            right, (int, sympy.Integer)
+        ):
+            return int(left) > int(right)
+        left = self.simplify(left)
+        right = self.simplify(right)
+        if left is right:
+            return False
         if isinstance(left, (int, sympy.Integer)) and isinstance(
             right, (int, sympy.Integer)
         ):
@@ -448,13 +499,22 @@ class SizeVarAllocator:
             d = int(denominator)
             return d != 0 and int(numerator) % d == 0
 
+        # Resolve replacements before constructing sympy.Eq
+        numerator = self.simplify(numerator)
+        denominator_s = self.simplify(denominator) if not isinstance(denominator, int) else denominator
+        if isinstance(numerator, (int, sympy.Integer)) and isinstance(
+            denominator_s, (int, sympy.Integer)
+        ):
+            d = int(denominator_s)
+            return d != 0 and int(numerator) % d == 0
+
         # The reason we skip compute here is to avoid the cost of trying to eval this symbolically.
         # see https://github.com/sympy/sympy/issues/28200
 
         if len(free_symbols(numerator)) > 20:
             return False
 
-        expr = sympy.Eq(numerator % denominator, 0)
+        expr = sympy.Eq(numerator % denominator_s, 0)
         return self.statically_known_true(expr)  # type: ignore[arg-type]
 
     def statically_known_power_of_2(self, expr: Expr) -> bool:

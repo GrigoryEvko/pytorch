@@ -14,7 +14,7 @@ import sympy
 
 from torch.utils._sympy.functions import (
     CeilDiv,
-    FloorDiv,
+    FloorDiv,  # CleanDiv is a subclass of FloorDiv, so isinstance(x, FloorDiv) covers both
     Identity,
     ModularIndexing,
 )
