@@ -1336,42 +1336,52 @@ def _join_dimensions_cached(expr: Expr) -> Expr:
     """
     assert isinstance(expr, sympy.Add)
 
-    scale = sympy.Wild("scale", exclude=[0], integer=True)
-    base = sympy.Wild("base", integer=True)
-    divisor = sympy.Wild("divisor", integer=True)
-    mod1 = sympy.Wild("modulus", integer=True)
-    mod2 = sympy.Wild("modulus2", integer=True)
     for term1 in expr.args:
-        m1 = term1.match(scale * ModularIndexing(base, divisor, mod1))
+        m1 = term1.match(
+            _WILD_SCALE * ModularIndexing(_WILD_BASE, _WILD_DIVISOR, _WILD_MODULUS)
+        )
         if m1:
             for term2 in expr.args:
                 m2 = term2.match(
-                    m1[scale]
-                    * m1[mod1]
-                    * ModularIndexing(m1[base], m1[divisor] * m1[mod1], mod2)
+                    m1[_WILD_SCALE]
+                    * m1[_WILD_MODULUS]
+                    * ModularIndexing(
+                        m1[_WILD_BASE],
+                        m1[_WILD_DIVISOR] * m1[_WILD_MODULUS],
+                        _WILD_MODULUS2,
+                    )
                 )
                 if m2 and term1 != term2:
                     expr = join_dimensions(
                         expr
                         - term1
                         - term2
-                        + m1[scale]
-                        * ModularIndexing(m1[base], m1[divisor], m1[mod1] * m2[mod2])
+                        + m1[_WILD_SCALE]
+                        * ModularIndexing(
+                            m1[_WILD_BASE],
+                            m1[_WILD_DIVISOR],
+                            m1[_WILD_MODULUS] * m2[_WILD_MODULUS2],
+                        )
                     )
                     return expr
     for term1 in expr.args:
-        m1 = term1.match(scale * ModularIndexing(base, divisor, mod1))
+        m1 = term1.match(
+            _WILD_SCALE * ModularIndexing(_WILD_BASE, _WILD_DIVISOR, _WILD_MODULUS)
+        )
         if m1:
             for term2 in expr.args:
                 m2 = term2.match(
-                    m1[scale] * m1[mod1] * FloorDiv(m1[base], m1[divisor] * m1[mod1])
+                    m1[_WILD_SCALE]
+                    * m1[_WILD_MODULUS]
+                    * FloorDiv(m1[_WILD_BASE], m1[_WILD_DIVISOR] * m1[_WILD_MODULUS])
                 )
                 if m2 is not None:  # in case of success we get an empty dict here
                     expr = join_dimensions(
                         expr
                         - term1
                         - term2
-                        + m1[scale] * FloorDiv(m1[base], m1[divisor])
+                        + m1[_WILD_SCALE]
+                        * FloorDiv(m1[_WILD_BASE], m1[_WILD_DIVISOR])
                     )
                     return expr
     return expr
