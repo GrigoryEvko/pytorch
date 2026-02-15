@@ -179,7 +179,7 @@ def binary_folding_init():
         if conv_node.args[1].op != "get_attr":
             return False
         # conv.bias
-        if conv_node.args[1] is not None and conv_node.args[1].op != "get_attr":
+        if conv_node.args[2] is not None and conv_node.args[2].op != "get_attr":
             return False
         if (
             not isinstance(other, int)
