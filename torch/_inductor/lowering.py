@@ -595,11 +595,18 @@ def broadcast_symbolic_shapes(a, b):
             output.append(y)
         else:
             V.graph.sizevars.check_equals(x, y)
-            if len(sympy.expand(y).free_symbols) < len(sympy.expand(x).free_symbols):
+            if len(y.free_symbols) < len(x.free_symbols):
                 output.append(y)  # prefer shorter formula
             else:
                 output.append(x)
     return tuple(reversed(output))
+
+
+def _maybe_expand(s):
+    """Skip sympy.expand for int/Symbol/Integer which are already canonical."""
+    if isinstance(s, (int, sympy.Integer, sympy.Symbol)):
+        return s
+    return sympy.expand(s)
 
 
 def promote_constants(inputs, override_return_dtype=None, type_promotion_kind=None):
@@ -700,27 +707,50 @@ def make_pointwise(
         )
         emulate_output_cast = emulate_precision_casts and dtype in low_pr_fp
 
-        def inner_fn(index):
-            assert len(index) == len(ranges), f"wrong ndim {index} {ranges}"
-            if dtype == torch.bool and override_fn_when_input_bool is not None:
-                return override_fn_when_input_bool(*[load(index) for load in loaders])
-            else:
+        # Split inner_fn into two versions to avoid per-element branch checks
+        # on emulate_precision_casts, which is almost always False.
+        if emulate_precision_casts:
+            # Pre-compute which inputs need precision cast emulation
+            low_pr_inputs = frozenset(
+                i
+                for i, inp in enumerate(inputs)
+                if inp.get_dtype() in low_pr_fp
+            )
+
+            def inner_fn(index):
+                assert len(index) == len(ranges), f"wrong ndim {index} {ranges}"
+                if dtype == torch.bool and override_fn_when_input_bool is not None:
+                    return override_fn_when_input_bool(
+                        *[load(index) for load in loaders]
+                    )
                 inputs_loaded = []
                 for inp_index, load in enumerate(loaders):
                     out = load(index)
-                    inp_dtype = inputs[inp_index].get_dtype()
-                    if emulate_precision_casts and inp_dtype in low_pr_fp:
+                    if inp_index in low_pr_inputs:
+                        inp_dtype = inputs[inp_index].get_dtype()
                         downcast = ops.to_dtype(out, inp_dtype, use_compute_types=False)
                         out = ops.to_dtype(downcast, inp_dtype)
                     inputs_loaded.append(out)
 
                 out = fn(*inputs_loaded)
                 if emulate_output_cast:
-                    # fp16/bf16 kernels are computed in fp32. Casting down to fp16/bf16 here,
-                    # then upcasting again, to emulate casts that eager would do.
+                    # fp16/bf16 kernels are computed in fp32. Casting down to
+                    # fp16/bf16 here, then upcasting again, to emulate casts
+                    # that eager would do.
                     downcast = ops.to_dtype(out, dtype, use_compute_types=False)
                     return ops.to_dtype(downcast, dtype)
                 return out
+
+        else:
+
+            def inner_fn(index):
+                assert len(index) == len(ranges), f"wrong ndim {index} {ranges}"
+                if dtype == torch.bool and override_fn_when_input_bool is not None:
+                    return override_fn_when_input_bool(
+                        *[load(index) for load in loaders]
+                    )
+                inputs_loaded = [load(index) for load in loaders]
+                return fn(*inputs_loaded)
 
         if not override_device:
             device = None
@@ -1329,7 +1359,7 @@ def slice_(x, dim=0, start=0, end=2**63, step=1, clamp=True):
     assert isinstance(x, TensorBox)
     dim = _validate_dim(x, dim, 0)
     size = x.get_size()[dim]
-    step = sympy.expand(step)
+    step = _maybe_expand(step)
     assert isinstance(step, sympy.Expr) or step > 0, step
 
     # maybe apply slice optimization
@@ -1349,8 +1379,8 @@ def slice_(x, dim=0, start=0, end=2**63, step=1, clamp=True):
             return default
 
         fn = lambda x: V.graph.sizevars.guard_or_false(x)  # noqa: E731
-        index = sympy.expand(index)
-        size = sympy.expand(size)
+        index = _maybe_expand(index)
+        size = _maybe_expand(size)
         if fn(sympy.Ge(index, 0)) and fn(sympy.Le(index, size)):
             return index
         elif fn(sympy.Lt(index, 0)) and fn(sympy.Ge(index, -size)):
@@ -1456,9 +1486,9 @@ def as_strided(x, size, stride, storage_offset=None):
     new_layout = ir.FixedLayout(
         new_device if new_device else old_layout.device,
         new_dtype if new_dtype else old_layout.dtype,
-        [sympy.expand(s) for s in size],
-        [sympy.expand(s) for s in stride],
-        sympy.expand(storage_offset or 0),
+        [_maybe_expand(s) for s in size],
+        [_maybe_expand(s) for s in stride],
+        _maybe_expand(storage_offset or 0),
     )
     return TensorBox(ir.ReinterpretView(data=storage, layout=new_layout))
 
@@ -2048,8 +2078,8 @@ def diagonal_scatter(input, src, offset: int = 0, dim1: int = 0, dim2: int = 1):
 
 @register_lowering(aten.select, type_promotion_kind=None)
 def select(x, dim, idx):
-    idx = sympy.expand(idx)
-    size = sympy.expand(x.get_size()[dim])
+    idx = _maybe_expand(idx)
+    size = _maybe_expand(x.get_size()[dim])
     actual_index = None
 
     if V.graph.sizevars.guard_or_false(sympy.Lt(idx, 0)):
