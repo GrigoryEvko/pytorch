@@ -468,6 +468,45 @@ def reinplace_inplaceable_ops_core(graph: torch.fx.Graph) -> None:
 
             mutated_inputs.add(node.args[0])
 
+    # Pre-compute per-storage-group overlap adjacency to avoid repeated
+    # 2-element compute_overlapping_tensors calls in can_inplace.
+    # For each storage group: one batch call prunes non-overlapping nodes,
+    # then targeted pairwise calls resolve exact adjacency.
+    _node_overlap_map: dict[Any, list[Any]] = {}
+    for storage, nodes in storage_to_nodes.items():
+        if len(nodes) <= 1:
+            for n in nodes:
+                _node_overlap_map[n] = nodes[:]
+            continue
+        tensors = [n.meta["val"] for n in nodes]
+        try:
+            overlapping_indices = compute_overlapping_tensors(tensors)
+        except GuardOnDataDependentSymNode:
+            # Conservative: assume everything overlaps with everything
+            for n in nodes:
+                _node_overlap_map[n] = nodes[:]
+            continue
+        if not overlapping_indices:
+            # No node overlaps with any other; each only "overlaps" with itself
+            for n in nodes:
+                _node_overlap_map[n] = [n]
+            continue
+        # Build exact pairwise adjacency among the overlapping subset.
+        # Nodes not in overlapping_indices only overlap with themselves.
+        overlap_subset = [nodes[i] for i in sorted(overlapping_indices)]
+        subset_tensors = [n.meta["val"] for n in overlap_subset]
+        adj: dict[Any, list[Any]] = {n: [n] for n in nodes}
+        for i in range(len(overlap_subset)):
+            for j in range(i + 1, len(overlap_subset)):
+                try:
+                    if len(compute_overlapping_tensors([subset_tensors[i], subset_tensors[j]])) != 0:
+                        adj[overlap_subset[i]].append(overlap_subset[j])
+                        adj[overlap_subset[j]].append(overlap_subset[i])
+                except GuardOnDataDependentSymNode:
+                    adj[overlap_subset[i]].append(overlap_subset[j])
+                    adj[overlap_subset[j]].append(overlap_subset[i])
+        _node_overlap_map.update(adj)
+
     # Per-pass memoization for is_meta_only_user to avoid O(M^N) traversal
     _meta_only_cache: dict[Any, bool] = {}
 
@@ -513,16 +552,8 @@ def reinplace_inplaceable_ops_core(graph: torch.fx.Graph) -> None:
         return False
 
     def can_inplace(node, mutated_arg):
-        # ls should be a list of tensors that all shares the same storage.
-        def _overlap(ls) -> bool:
-            try:
-                return len(compute_overlapping_tensors(ls)) != 0
-            except GuardOnDataDependentSymNode:
-                # If we fail with data dependent error we assume they all overlap.
-                return True
-
         if isinstance(mutated_arg, (list, tuple)):
-            # TODO Using _overlap here causes a several issues.
+            # TODO Using overlap here causes several issues.
             unique_storages = OrderedSet(node_storage_cache.get(arg) for arg in mutated_arg)
             if len(unique_storages) != len(mutated_arg):
                 # At least two Tensors in mutated_arg alias each other, so we can't reinplace it.
@@ -535,14 +566,8 @@ def reinplace_inplaceable_ops_core(graph: torch.fx.Graph) -> None:
         if storage is None:
             return False
 
-        shared_view_nodes = storage_to_nodes[storage]
-
-        # Only keep tensor that might overlap with mutated_arg.
-        shared_view_nodes = [
-            v
-            for v in shared_view_nodes
-            if _overlap([mutated_arg.meta["val"], v.meta["val"]])
-        ]
+        # Use pre-computed overlap adjacency instead of per-node C++ calls
+        shared_view_nodes = _node_overlap_map.get(mutated_arg, storage_to_nodes[storage])
 
         if mutated_arg.op in ("placeholder", "get_attr"):
             # Get the first copy_ node that mutates the mutated_arg.
