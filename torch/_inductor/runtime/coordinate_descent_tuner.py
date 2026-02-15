@@ -18,6 +18,39 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
+# Fields that interact: changing one often shifts the optimum for its neighbors.
+# Used by the stale-field-skip optimization to re-check related fields when one
+# improves. For example, increasing XBLOCK may change the optimal num_warps.
+_RELATED_FIELDS: dict[str, list[str]] = {
+    "XBLOCK": ["num_warps", "YBLOCK", "R0_BLOCK"],
+    "YBLOCK": ["num_warps", "XBLOCK", "ZBLOCK"],
+    "ZBLOCK": ["num_warps", "YBLOCK"],
+    "R0_BLOCK": ["num_warps", "XBLOCK", "R1_BLOCK"],
+    "R1_BLOCK": ["num_warps", "R0_BLOCK"],
+    "BLOCK_M": ["num_warps", "BLOCK_K", "num_stages"],
+    "BLOCK_N": ["num_warps", "BLOCK_K", "num_stages"],
+    "BLOCK_K": ["num_warps", "BLOCK_M", "BLOCK_N", "num_stages"],
+    "num_warps": [
+        "XBLOCK",
+        "YBLOCK",
+        "ZBLOCK",
+        "R0_BLOCK",
+        "BLOCK_M",
+        "BLOCK_N",
+        "BLOCK_K",
+    ],
+    "num_stages": ["BLOCK_M", "BLOCK_N", "BLOCK_K", "num_warps"],
+    "NUM_STAGES": ["XBLOCK", "R0_BLOCK", "num_warps"],
+    "waves_per_eu": ["num_warps"],
+}
+
+# Cross-kernel tuning result cache. Keyed by a tuple of (sorted tunable field
+# names present in the config, device capability string). Stores the best config
+# found so far so that kernels with identical block structure can skip early
+# iterations of coordinate descent.
+_TUNING_RESULT_CACHE_MAX = 256
+_tuning_result_cache: dict[tuple, "triton.Config"] = {}
+
 
 def get_field(config, name):
     if name == "num_warps":
@@ -37,6 +70,18 @@ def set_field(config, name, value):
         config.num_stages = value
     else:
         config.kwargs[name] = value
+
+
+def _make_cache_key(config, tunable_fields, inductor_meta, size_hints=None):
+    """Build a cache key from the fields present in config, device, and size hints."""
+    present = tuple(
+        sorted(f for f in tunable_fields if get_field(config, f) is not None)
+    )
+    device_cap = inductor_meta.get("device_capability", "")
+    # Include size_hints so kernels with different size constraints don't share
+    # cached configs that would violate their bounds.
+    hints = tuple(sorted(size_hints.items())) if size_hints else ()
+    return (present, device_cap, hints)
 
 
 class CoordescTuner:
@@ -227,19 +272,30 @@ class CoordescTuner:
         func: Callable[["triton.Config"], float],
         best_config,
         best_timing,
+        productive_fields=None,
     ):
         """
-        Check all directions. We only do this once the regular coordinate
-        descent tuning find no better choices any more.
-        We only have a few tunable fields, so this should be fine.
+        Check multi-field combinations. Only fields that showed individual
+        improvement (productive_fields) are varied; the rest are held at their
+        current value. When the full product would exceed
+        coordinate_descent_max_combinations, fall back to pairwise
+        combinations of productive fields to keep the search tractable.
         """
+        max_combinations = self.inductor_meta.get(
+            "coordinate_descent_max_combinations", 32
+        )
+        radius = self.inductor_meta.get("coordinate_descent_search_radius", 1)
+
         candidate_values_list = []
         effective_fields = []
         for field in self.tunable_fields:
             old_value = get_field(best_config, field)
             if old_value is None:
                 continue
-            radius = self.inductor_meta.get("coordinate_descent_search_radius", 1)
+            # Only vary fields that were individually productive (if we have
+            # that information). Others are held constant (include_self only).
+            if productive_fields is not None and field not in productive_fields:
+                continue
             candidate_values = self.get_neighbour_values(
                 field,
                 old_value,
@@ -249,15 +305,36 @@ class CoordescTuner:
             candidate_values_list.append(candidate_values)
             effective_fields.append(field)
 
-        choices = itertools.product(*candidate_values_list)
+        if not effective_fields:
+            return False, best_config, best_timing
+
+        # Estimate total combinations from the full product
+        total = 1
+        for vals in candidate_values_list:
+            total *= len(vals)
+
+        if total <= max_combinations:
+            # Small enough: evaluate the full product
+            choices = itertools.product(*candidate_values_list)
+        else:
+            # Too large: evaluate pairwise combinations only. For each pair of
+            # fields, try their joint product while holding others at current.
+            choices = self._pairwise_combinations(
+                best_config, effective_fields, candidate_values_list, max_combinations
+            )
+
         improved = False
+        evaluated = 0
         for choice in choices:
+            if evaluated >= max_combinations:
+                break
             assert len(choice) == len(effective_fields)
             candidate_config = copy.deepcopy(best_config)
             for new_val, field in zip(choice, effective_fields):
                 set_field(candidate_config, field, new_val)
             if not self.is_valid_config(candidate_config):
                 continue
+            evaluated += 1
             cmp_res, candidate_timing = self.compare_config(
                 func, candidate_config, best_config, best_timing
             )
@@ -267,6 +344,35 @@ class CoordescTuner:
                 best_timing = candidate_timing
 
         return improved, best_config, best_timing
+
+    def _pairwise_combinations(
+        self, best_config, effective_fields, candidate_values_list, max_combinations
+    ):
+        """
+        Generate combinations that vary at most two fields at a time while
+        keeping all others at their current (best) value. Yields tuples of
+        length len(effective_fields).
+        """
+        n = len(effective_fields)
+        current_vals = [get_field(best_config, f) for f in effective_fields]
+        seen = set()
+        count = 0
+        for i in range(n):
+            for j in range(i, n):
+                for vi in candidate_values_list[i]:
+                    vals_j = candidate_values_list[j] if j != i else [vi]
+                    for vj in vals_j:
+                        combo = list(current_vals)
+                        combo[i] = vi
+                        combo[j] = vj
+                        key = tuple(combo)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        count += 1
+                        if count > max_combinations:
+                            return
+                        yield key
 
     def compare_config(self, func, candidate_config, best_config, best_timing):
         """
@@ -294,6 +400,39 @@ class CoordescTuner:
             return True, candidate_timing
         return False, candidate_timing
 
+    def _get_starting_config(self, baseline_config):
+        """
+        Check the kernel similarity cache for a previously tuned config with
+        the same block structure and device. If found, use it as the starting
+        point instead of the heuristic baseline -- this lets similar kernels
+        skip redundant early iterations.
+        """
+        tunable_fields = self.tunable_fields
+        cache_key = _make_cache_key(
+            baseline_config, tunable_fields, self.inductor_meta, self.size_hints
+        )
+        cached = _tuning_result_cache.get(cache_key)
+        if cached is None:
+            return baseline_config, cache_key
+
+        # Build a candidate from the cache: take the cached field values but
+        # only for fields that exist in the current baseline config.
+        candidate = copy.deepcopy(baseline_config)
+        usable = False
+        for field in tunable_fields:
+            cached_val = get_field(cached, field)
+            baseline_val = get_field(baseline_config, field)
+            if cached_val is not None and baseline_val is not None:
+                set_field(candidate, field, cached_val)
+                usable = True
+
+        if usable and self.is_valid_config(candidate):
+            log.debug(
+                "%s: Using cached starting config %s", self.name, candidate
+            )
+            return candidate, cache_key
+        return baseline_config, cache_key
+
     def autotune(
         self,
         # pyrefly: ignore [missing-attribute]
@@ -312,15 +451,49 @@ class CoordescTuner:
             baseline_config,
             baseline_timing,
         )
-        improved = True
+
         best_config = baseline_config
         best_timing = baseline_timing
         tunable_fields = self.tunable_fields
 
-        while improved:
+        # (5) Kernel similarity cache: try a previously tuned config as the
+        # starting point if one exists for this block structure + device.
+        starting_config, cache_key = self._get_starting_config(baseline_config)
+        if starting_config is not baseline_config:
+            try:
+                starting_timing = self.call_func(func, starting_config)
+            except Exception:
+                starting_timing = float("inf")
+            if self.has_improvement(best_timing, starting_timing):
+                log.debug(
+                    "%s: Cached start config improved %f -> %f",
+                    self.name,
+                    best_timing,
+                    starting_timing,
+                )
+                best_config = starting_config
+                best_timing = starting_timing
+
+        # (1) Configurable iteration limit
+        max_iters = self.inductor_meta.get(
+            "coordinate_descent_max_iterations", 10
+        )
+
+        # (3) Track which fields produced improvement; only re-check
+        # productive fields and their neighbors in subsequent rounds.
+        productive_fields: set[str] = set(tunable_fields)
+
+        for iteration in range(max_iters):
+            round_start_timing = best_timing
             improved = False
+            next_productive: set[str] = set()
 
             for name in tunable_fields:
+                # (3) Skip fields that didn't improve and aren't related to
+                # one that did, after the first iteration.
+                if iteration > 0 and name not in productive_fields:
+                    continue
+
                 cur_val = get_field(best_config, name)
                 # some kernel don't have R0_BLOCK/YBLOCK/ZBLOCK. So cur_val may be None
                 if cur_val is None:
@@ -343,24 +516,59 @@ class CoordescTuner:
                     if cmp_res:
                         improved = True
                         best_config, best_timing = candidate_config, candidate_timing
+                        next_productive.add(name)
+                        # Mark related fields as worth re-checking
+                        for related in _RELATED_FIELDS.get(name, ()):
+                            next_productive.add(related)
 
-            if not improved and self.inductor_meta.get(
-                "coordinate_descent_check_all_directions"
-            ):
-                old_best_timing = best_timing
-                improved, best_config, best_timing = self.check_all_tuning_directions(
-                    func, best_config, best_timing
+            if not improved:
+                # (4) Smarter check_all_directions: only vary productive fields
+                if self.inductor_meta.get(
+                    "coordinate_descent_check_all_directions"
+                ):
+                    old_best_timing = best_timing
+                    (
+                        dir_improved,
+                        best_config,
+                        best_timing,
+                    ) = self.check_all_tuning_directions(
+                        func, best_config, best_timing, productive_fields
+                    )
+
+                    if dir_improved:
+                        msg = red_text(
+                            "%s: Coordinate descend tuning found improvement of %.3fx by looking in all directions."
+                        )
+                        log.debug(
+                            msg,
+                            self.name,
+                            old_best_timing / best_timing,
+                        )
+                        # Multi-field combo improved: re-check all fields
+                        # next round since we don't know which contributed.
+                        next_productive = set(tunable_fields)
+                    else:
+                        break
+                else:
+                    break
+
+            # (2) Improvement threshold with early stopping: if the round's
+            # total improvement is below 0.5%, further rounds are unlikely to
+            # be worthwhile given the benchmarking cost.
+            if round_start_timing > 0:
+                improvement_ratio = (
+                    (round_start_timing - best_timing) / round_start_timing
                 )
-
-                if improved:
-                    msg = red_text(
-                        "%s: Coordinate descend tuning found improvement of %.3fx by looking in all directions."
-                    )
+                if improvement_ratio < 0.005:
                     log.debug(
-                        msg,
+                        "%s: Stopping early, improvement ratio %.4f < 0.005",
                         self.name,
-                        old_best_timing / best_timing,
+                        improvement_ratio,
                     )
+                    break
+
+            # (3) Narrow the set of fields for the next round
+            productive_fields = next_productive if next_productive else set()
 
         log.debug(
             "%s: Improve from %s %f -> %s %f, %.3fx",
@@ -371,6 +579,14 @@ class CoordescTuner:
             best_timing,
             baseline_timing / best_timing,
         )
+
+        # (5) Update the kernel similarity cache with the best result.
+        # Evict oldest entries when the cache grows too large.
+        if len(_tuning_result_cache) >= _TUNING_RESULT_CACHE_MAX:
+            # Remove the oldest quarter to amortize eviction cost.
+            for k in list(itertools.islice(_tuning_result_cache, _TUNING_RESULT_CACHE_MAX // 4)):
+                del _tuning_result_cache[k]
+        _tuning_result_cache[cache_key] = best_config
 
         return best_config
 
