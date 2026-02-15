@@ -125,14 +125,13 @@ class SizeVarAllocator:
         self._simplify_with_ranges() can be expensive, cache its results
         """
         cache: dict[tuple[Any, ...], Expr] = {}
-        replacement_count = len(self.replacements)
+        prior_version = self.shape_env._version_counter
 
         def simplify_with_ranges(expr: Expr, var_ranges: VarRanges) -> Expr:
-            nonlocal replacement_count
-            if replacement_count != len(self.replacements):
-                # new replacements invalidates cached results
+            nonlocal prior_version
+            if prior_version != self.shape_env._version_counter:
                 cache.clear()
-                replacement_count = len(self.replacements)
+                prior_version = self.shape_env._version_counter
             key = (expr, *var_ranges.items())
             result = cache.get(key)
             if result is None:
@@ -297,8 +296,6 @@ class SizeVarAllocator:
                     # approximate test passed, try sound version
                     va = index_vars[a]
                     vb = index_vars[b]
-                    m1 = sympy_index_symbol("_merge_tester1")
-                    m2 = sympy_index_symbol("_merge_tester2")
                     # NOTE: can't sub vb=0 here in case va * vb appears in the expression,
                     # in which case both expr1 and expr2 would be zero!
                     expr1 = sympy_subs(index_formulas[k], {va: m1 * sizes[a], vb: m2})
@@ -320,6 +317,7 @@ class SizeVarAllocator:
                     changed = True
                     sizes[i] = sizes[i] * sizes[j]
                     sizes[j] = None
+                    break  # sizes mutated; restart product loop
 
         def reindex(index):
             it = list(reversed(index))
@@ -893,13 +891,13 @@ class SizeVarAllocator:
         has been invalidated.
         """
         fn_cache = functools.lru_cache(maxsize)(fn)
-        prior_len = len(self.replacements)
+        prior_version = self.shape_env._version_counter
 
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
-            nonlocal prior_len
-            if prior_len != len(self.replacements):
-                prior_len = len(self.replacements)
+            nonlocal prior_version
+            if prior_version != self.shape_env._version_counter:
+                prior_version = self.shape_env._version_counter
                 fn_cache.cache_clear()
             return fn_cache(*args, **kwargs)
 
