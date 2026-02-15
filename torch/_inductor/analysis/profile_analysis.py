@@ -50,9 +50,6 @@ def register_adapter(
     AdapterType,
 ]:
     def decorator(func: AdapterType) -> AdapterType:
-        # pyrefly: ignore [unknown-name]
-        global _adapters_map
-
         if isinstance(aten, str):
             adapters_map[aten] = func
         else:
@@ -273,16 +270,12 @@ def _estimate_gb(event: dict[str, Any]) -> float:
             B * mm_formula(M, N, K, mul_type_size) + add_in_size * add_type_size
         ) / 1e9
     elif op_name == "bmm":
-        add_in_size = math.prod(pytree.tree_flatten(input_shapes[0])[0])
-        add_type_size = _get_size_from_string(event["args"]["Input type"][0])
         B = input_shapes[0][0]
         M = input_shapes[0][1]
         N = input_shapes[0][2]
         K = input_shapes[1][2]
-        mul_type_size = _get_size_from_string(event["args"]["Input type"][1])
-        return (
-            B * mm_formula(M, N, K, mul_type_size) + add_in_size * add_type_size
-        ) / 1e9
+        type_size = _get_size_from_string(event["args"]["Input type"][0])
+        return (B * mm_formula(M, N, K, type_size)) / 1e9
     elif op_name in [
         "convolution",
         "_convolution",
@@ -321,6 +314,7 @@ def _create_extern_mapping(
         if (
             "args" not in event
             or "External id" not in event["args"]
+            or "cat" not in event
             or event["cat"] != "cpu_op"
         ):
             continue
