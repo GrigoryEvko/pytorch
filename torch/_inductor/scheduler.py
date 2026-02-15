@@ -3653,15 +3653,40 @@ class Scheduler:
         Populate each node.ancestors
         """
         # note self.nodes is topologically sorted
-        name_to_ancestors: dict[str, set[str]] = {}
-        for node in self.nodes:
-            ancestors: set[str] = set()
+        #
+        # Use Python big-integer bitsets for the transitive closure.
+        # Each node gets an integer ID; its ancestor set is a single int
+        # where bit k is set iff node k is an ancestor. Bitwise OR is
+        # O(n/64) -- much faster than set-of-str union for large graphs.
+        id_to_name: list[str] = []
+        name_to_id: dict[str, int] = {}
+        for i, node in enumerate(self.nodes):
+            name = node.get_name()
+            name_to_id[name] = i
+            id_to_name.append(name)
+
+        n = len(self.nodes)
+        ancestors_bits: list[int] = [0] * n
+
+        for i, node in enumerate(self.nodes):
+            bits = 0
             for dep in node.unmet_dependencies:
                 dep_node_name = self.name_to_buf[dep.name].defining_op_name()
-                ancestors.add(dep_node_name)
-                ancestors |= name_to_ancestors[dep_node_name]
-            name_to_ancestors[node.get_name()] = ancestors
-            node.ancestors = ancestors
+                dep_id = name_to_id[dep_node_name]
+                bits |= (1 << dep_id) | ancestors_bits[dep_id]
+            ancestors_bits[i] = bits
+
+        # Materialize set[str] from the bigint bitmasks
+        for i, node in enumerate(self.nodes):
+            bits = ancestors_bits[i]
+            names: set[str] = set()
+            b = bits
+            while b:
+                lsb = b & (-b)
+                idx = lsb.bit_length() - 1
+                names.add(id_to_name[idx])
+                b ^= lsb
+            node.ancestors = names
 
         for order, node in enumerate(self.nodes):
             node.min_order = order
