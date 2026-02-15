@@ -438,8 +438,8 @@ def reinplace_inplaceable_ops_core(graph: torch.fx.Graph) -> None:
     storage_to_nodes = defaultdict(list)
     node_order: dict[Any, int] = {}
     node_storage_cache: dict[Any, int | None] = {}
-    for i, node in enumerate(reversed(graph.nodes)):
-        node_order[node] = len(graph.nodes) - i - 1
+    for i, node in enumerate(graph.nodes):
+        node_order[node] = i
         storage = get_node_storage(node)
         node_storage_cache[node] = storage
         if storage is not None:
@@ -462,8 +462,9 @@ def reinplace_inplaceable_ops_core(graph: torch.fx.Graph) -> None:
             ):
                 src = src.args[0]
 
-            copy_args_to_copy_nodes[(dst, src)] = node
-            copy_nodes[dst] = node
+            # Keep the earliest copy node per key (first wins in forward order)
+            copy_args_to_copy_nodes.setdefault((dst, src), node)
+            copy_nodes.setdefault(dst, node)
 
             mutated_inputs.add(node.args[0])
 
