@@ -694,7 +694,7 @@ def do_auto_functionalize_v2(
             arg_to_base_index[arg_name] = {}
             for i, tensor in enumerate(arg):
                 if tensor is None:
-                    arg_to_base_index[arg_name].append(None)
+                    arg_to_base_index[arg_name][i] = None
                     continue
 
                 update_dict(tensor, arg_name, i)
