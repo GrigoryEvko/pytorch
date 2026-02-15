@@ -101,8 +101,7 @@ def _default_custom_combo_kernel_horizontal_partition(
         large_pointwise = [
             n
             for n in not_reduction
-            if not node_info_map[n].features.is_reduction()
-            and len(node_info_map[n].tiling) == 2
+            if len(node_info_map[n].tiling) == 2
             and V.graph.sizevars.shape_env.has_hint(node_info_map[n].tiling["x"])
             and V.graph.sizevars.size_hint(node_info_map[n].tiling["x"]) > LARGE_NUMELS
         ]
@@ -1060,7 +1059,7 @@ class ComboKernel(Kernel):
 
             result.writeline("args = get_args()")
             result.writeline(
-                f"ms = benchmarker.benchmark(call, fn_args=(args,), device={device.type},rep=40)"
+                f"ms = benchmarker.benchmark(call, fn_args=(args,), device='{device.type}', rep=40)"
             )
             result.writeline(f"num_gb = {num_gb}")
             result.writeline("gb_per_s = num_gb / (ms / 1e3)")

@@ -2547,7 +2547,7 @@ class SIMDScheduling(BaseScheduling):
                                     collapse_ranges(ranges[:split]),
                                     collapse_ranges(ranges[split:]),
                                 ],
-                                reduction_numel,
+                                is_pointwise,
                             ),
                             score=score,
                             name=dep.name,
