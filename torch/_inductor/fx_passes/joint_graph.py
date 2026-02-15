@@ -68,8 +68,8 @@ def lazy_init(input_device: Optional[torch.device] = None):
 
 def remove_no_ops(
     gm: torch.fx.GraphModule,
-    zeros: OrderedSet[torch.fx.Node],
-    ones: OrderedSet[torch.fx.Node],
+    zeros: set[torch.fx.Node],
+    ones: set[torch.fx.Node],
 ):
     with torch.utils._python_dispatch._disable_current_modes():
         "Removes no-ops: (+ 0, - 0, * 1, / 1)"
@@ -110,7 +110,7 @@ def remove_no_ops(
             replacement.meta.update(node.meta)
             graph.erase_node(node)
 
-        for node in graph.find_nodes(op="call_function", target=aten.add.Tensor):
+        for node in graph.find_nodes(op="call_function", target=aten.add.Tensor, sort=False):
             # TODO handle Tensor-Scalar adds, it's a different schema
             if len(node.args) == 2:
                 if (
@@ -122,14 +122,14 @@ def remove_no_ops(
                 replace_index = 1 if node.args[0] in zeros else 0
                 replace_no_op(node, replace_index)
 
-        for node in graph.find_nodes(op="call_function", target=aten.sub.Tensor):
+        for node in graph.find_nodes(op="call_function", target=aten.sub.Tensor, sort=False):
             if len(node.args) == 2:
                 if node.args[1] not in zeros or node.kwargs.get("alpha", 1) != 1:
                     continue
 
                 replace_no_op(node, 0)
 
-        for node in graph.find_nodes(op="call_function", target=aten.mul.Tensor):
+        for node in graph.find_nodes(op="call_function", target=aten.mul.Tensor, sort=False):
             if len(node.args) == 2:
                 if not any(e in ones for e in node.args):
                     continue
@@ -137,12 +137,12 @@ def remove_no_ops(
                 replace_input_index = 1 if node.args[0] in ones else 0
                 replace_no_op(node, replace_input_index)
 
-        for node in graph.find_nodes(op="call_function", target=aten.div.Tensor):
+        for node in graph.find_nodes(op="call_function", target=aten.div.Tensor, sort=False):
             if len(node.args) == 2 and node.args[1] in ones:
                 replace_no_op(node, 0)
 
         # meta tensors returned from the graph have no data and can be replaced with empty_strided
-        for output_node in graph.find_nodes(op="output"):
+        for output_node in graph.find_nodes(op="output", sort=False):
             had_meta_return = False
 
             def visit(n):
@@ -263,10 +263,10 @@ class UniformValueConstantFolder(ConstantFolder):
         """
         for op in itertools.chain(
             self.module.graph.find_nodes(  # type: ignore[operator, union-attr]
-                op="call_function", target=torch.ops.aten.mul.Tensor
+                op="call_function", target=torch.ops.aten.mul.Tensor, sort=False
             ),
             self.module.graph.find_nodes(  # type: ignore[operator, union-attr]
-                op="call_function", target=torch.ops.aten.mul.Scalar
+                op="call_function", target=torch.ops.aten.mul.Scalar, sort=False
             ),
         ):
             tensor_val = op.meta.get("val", None)
@@ -299,7 +299,7 @@ class UniformValueConstantFolder(ConstantFolder):
         self.constant_data_ptrs[node] = StorageWeakRef(tensor.untyped_storage())
 
     def insert_placerholder_values(self, env: dict[torch.fx.Node, Any]) -> None:
-        for n in self.module.graph.find_nodes(op="placeholder"):  # type: ignore[operator, union-attr]
+        for n in self.module.graph.find_nodes(op="placeholder", sort=False):  # type: ignore[operator, union-attr]
             if "val" in n.meta and isinstance(n.meta["val"], torch.SymInt):
                 env[n] = n.meta["val"]
             else:
@@ -448,8 +448,8 @@ def constant_fold_uniform_value(gm: torch.fx.GraphModule):
 
         graph = gm.graph
 
-        zeros = OrderedSet[Any]()
-        ones = OrderedSet[Any]()
+        zeros: set[Any] = set()
+        ones: set[Any] = set()
 
         # Got failures in `test_is_set_to_cuda` if we change aliasing on constants,
         # so just constant-ify if a Tensor is unaliased
@@ -550,7 +550,7 @@ def canonicalize_quant_mapping(gm: torch.fx.GraphModule):
     """
     graph = gm.graph
     invoke_quant_invocations = graph.find_nodes(
-        op="call_function", target=torch.ops.higher_order.invoke_quant_packed
+        op="call_function", target=torch.ops.higher_order.invoke_quant_packed, sort=False
     )
     for invoke_quant in invoke_quant_invocations:
         kwargs = dict(invoke_quant.kwargs)
