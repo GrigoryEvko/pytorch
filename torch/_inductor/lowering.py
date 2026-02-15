@@ -299,6 +299,12 @@ def is_boolean_type(x: Any) -> TypeGuard[Union[TensorBox, bool]]:
         return isinstance(x, bool)
 
 
+@functools.lru_cache(maxsize=None)
+def _meta_tensor_for_dtype_promotion(dtype: torch.dtype, ndim: int) -> torch.Tensor:
+    """Cached meta-device tensor for dtype promotion (no storage allocated)."""
+    return torch.empty([1] * ndim, dtype=dtype, device="meta")
+
+
 def get_promoted_dtype(
     *args: Any,
     type_promotion_kind: ELEMENTWISE_TYPE_PROMOTION_KIND,
@@ -308,9 +314,7 @@ def get_promoted_dtype(
         if isinstance(inp, (Number, sympy.Basic)):
             return inp
         else:
-            dim = len(inp.get_size())
-            # construct a tmp tensor to feed into torch.result_type
-            return torch.zeros([1] * dim, dtype=inp.get_dtype())
+            return _meta_tensor_for_dtype_promotion(inp.get_dtype(), len(inp.get_size()))
 
     inps = [construct_input(arg) for arg in args]
     compute_dtype, result_dtype = elementwise_dtypes(
@@ -375,6 +379,27 @@ def transform_args(
     """
     Transforms arguments for broadcasting and type promotion
     """
+
+    # Fast path: binary op with exactly 2 tensor args, no kwargs, no bool convert.
+    # Covers add, mul, sub, div and similar -- the most common lowering pattern.
+    if (
+        len(args) == 2
+        and not kwargs
+        and not convert_input_to_bool
+        and isinstance(args[0], TensorBox)
+        and isinstance(args[1], TensorBox)
+    ):
+        a, b = args[0], args[1]
+        if type_promotion_kind is not None:
+            dtype = get_promoted_dtype(
+                a, b, type_promotion_kind=type_promotion_kind
+            )
+            device = a.get_device()
+            a = to_dtype(maybe_copy_cpu_scalar(a, device), dtype)
+            b = to_dtype(maybe_copy_cpu_scalar(b, device), dtype)
+        if broadcast:
+            a, b = broadcast_tensors(a, b)
+        return [a, b], kwargs
 
     args_indices = [i for i, x in enumerate(args) if isinstance(x, TensorBox)]
     kwargs_indices = [k for k, v in kwargs.items() if isinstance(v, TensorBox)]
@@ -492,6 +517,13 @@ def _register_lowering(
         convert_input_to_bool: some logical ops require inputs are converted to bool
     """
 
+    aten_fn = get_overloads(aten_fn)
+
+    # Precompute once at registration time instead of checking on every call
+    _is_fallback = all(
+        (fn in fallbacks or in_namespace(fn, "_c10d_functional")) for fn in aten_fn
+    )
+
     @functools.wraps(decomp_fn)
     def wrapped(*args, **kwargs):
         args: list[Any] = list(args)
@@ -502,9 +534,7 @@ def _register_lowering(
             unpacked = True
             args = list(args[0])
 
-        if not all(
-            (fn in fallbacks or in_namespace(fn, "_c10d_functional")) for fn in aten_fn
-        ):
+        if not _is_fallback:
             # explicitly assert for "out=" ops for better error messages
             assert not any(x == "out" for x in kwargs), "out= ops aren't yet supported"
 
@@ -519,8 +549,6 @@ def _register_lowering(
         validate_ir(out)
 
         return out
-
-    aten_fn = get_overloads(aten_fn)
 
     lowering_dict.update(dict.fromkeys(aten_fn, wrapped))
     return wrapped
@@ -2886,15 +2914,6 @@ def sdpa_constraint(fx_node, *args, **kwargs):
                 ir.ExternKernel.realize_input(arg), meta_stride_expr
             )
 
-        if (
-            isinstance(arg, IRNode)
-            and arg.maybe_get_stride() is not None
-            and is_aligned_tensor
-        ):
-            return ir.try_match_insignificant_strides(
-                ir.ExternKernel.realize_input(arg), meta_stride_expr
-            )
-
         if effn_attn_fwd_bias:
             out_size = list(arg.get_size())
 
@@ -2932,20 +2951,6 @@ def sdpa_constraint(fx_node, *args, **kwargs):
                 out_strides[i] = stride
 
             return ir.ExternKernel.require_exact_strides(arg, out_strides)
-
-        if is_aligned_tensor:
-            return ir.try_match_insignificant_strides(
-                ir.ExternKernel.realize_input(arg), meta_stride_expr
-            )
-
-        if (
-            isinstance(arg, IRNode)
-            and arg.maybe_get_stride() is not None
-            and is_aligned_tensor
-        ):
-            return ir.try_match_insignificant_strides(
-                ir.ExternKernel.realize_input(arg), meta_stride_expr
-            )
 
         def is_aligned(x):
             return V.graph.sizevars.guard_or_false(
