@@ -617,48 +617,61 @@ def promote_constants(inputs, override_return_dtype=None, type_promotion_kind=No
     if override_return_dtype is None and type_promotion_kind is None:
         type_promotion_kind = ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
 
-    if not any(isinstance(x, (sympy.Basic, int, float)) for x in inputs):
+    # Single pass: classify inputs and find example tensor
+    has_scalar = False
+    example_tensor = None
+    for x in inputs:
+        if isinstance(x, (int, float, sympy.Basic)):
+            has_scalar = True
+        elif example_tensor is None and isinstance(
+            x, (TensorBox, ExpandView, ir.Constant)
+        ):
+            example_tensor = x
+
+    if not has_scalar:
         return inputs
-    if all(isinstance(x, (int, float, sympy.Basic)) for x in inputs):
+
+    # All scalars -- no tensor reference needed
+    if example_tensor is None:
         dtype = override_return_dtype or get_promoted_dtype(
             *inputs,
             # pyrefly: ignore [bad-argument-type]
             type_promotion_kind=type_promotion_kind,
         )
+        return [
+            ir.IndexingConstant(index=x, dtype=dtype, device=decode_device(None))
+            if isinstance(x, sympy.Basic)
+            else ir.Constant(value=x, dtype=dtype, device=decode_device(None))
+            for x in inputs
+        ]
 
-        def const_func(x):
-            if isinstance(x, sympy.Basic):
-                return ir.IndexingConstant(
-                    index=x, dtype=dtype, device=decode_device(None)
-                )
-            else:
-                return ir.Constant(value=x, dtype=dtype, device=decode_device(None))
-
-        return [const_func(x) for x in inputs]
-    ex = next(x for x in inputs if isinstance(x, (TensorBox, ExpandView, ir.Constant)))
+    # Mixed scalars and tensors -- expand scalars to match example tensor
     out = []
     for x in inputs:
         if isinstance(x, (int, float)):
             out.append(
                 ExpandView.create(
                     ir.Constant(
-                        value=x, dtype=ex.get_dtype(), device=ex.get_device_or_error()
+                        value=x,
+                        dtype=example_tensor.get_dtype(),
+                        device=example_tensor.get_device_or_error(),
                     ),
-                    list(ex.get_size()),
+                    list(example_tensor.get_size()),
                 )
             )
         elif isinstance(x, sympy.Basic):
             out.append(
                 ExpandView.create(
                     IndexingConstant(
-                        index=x, dtype=ex.get_dtype(), device=ex.get_device_or_error()
+                        index=x,
+                        dtype=example_tensor.get_dtype(),
+                        device=example_tensor.get_device_or_error(),
                     ),
-                    list(ex.get_size()),
+                    list(example_tensor.get_size()),
                 )
             )
         else:
             out.append(x)
-
     return out
 
 
