@@ -232,7 +232,7 @@ class UniformValueConstantFolder(ConstantFolder):
                     self.symint_nodes[n.meta["val"]] = n
 
         # reference from torch/_funtorch/partitioners.py:get_default_op_list
-        self.view_op_packets = [
+        self.view_op_packets = frozenset({
             aten.squeeze,
             aten.unsqueeze,
             aten.alias,
@@ -243,7 +243,7 @@ class UniformValueConstantFolder(ConstantFolder):
             aten.expand,
             aten.as_strided,
             aten.permute,
-        ]
+        })
 
         self.indexing_op_packets = OrderedSet(
             [
