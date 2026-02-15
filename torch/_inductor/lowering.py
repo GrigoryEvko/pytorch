@@ -1528,54 +1528,76 @@ def pointwise_cat(inputs, dim=0):
         prev_end = inputs_ranges[-1][-1]  # type: ignore[assignment]
 
     inputs_loaders = [inp.make_loader() for inp in inputs]
+    n = len(inputs)
+
+    def _make_mask(idx_dim, i):
+        """Build the in-bounds mask for input i."""
+        start = (
+            ops.constant(0, torch.int64)
+            if i == 0
+            else ops.index_expr(inputs_ranges[i][0], torch.int64)
+        )
+        end = ops.index_expr(inputs_ranges[i][1], torch.int64)
+        start_cond = ops.ge(idx_dim, start)
+        end_cond = ops.lt(idx_dim, end)
+        if i == 0:
+            return end_cond
+        if i == n - 1:
+            return start_cond
+        return ops.and_(start_cond, end_cond)
+
+    def _make_load(idx, idx_dim, i):
+        """Emit a masked load for input i with adjusted index."""
+        mask = _make_mask(idx_dim, i)
+        idx_load = list(idx)
+        # Adjust index: subtract cumulative offset of this input.
+        # Identity prevents expansion of index * stride to keep expression
+        # in same int bitwidth as shape.
+        idx_load[dim] = Identity(idx_load[dim] - inputs_ranges[i][0])
+        return ops.masked(
+            mask,
+            lambda: inputs_loaders[i](idx_load),
+            0.0,
+        )
 
     def inner_fn(idx):
         idx_dim = ops.index_expr(idx[dim], torch.int64)
 
-        masks = []
-        masked_loads = []
-        for i in range(len(inputs)):
-            start = (
-                ops.constant(0, torch.int64)
-                if i == 0
-                else ops.index_expr(inputs_ranges[i][0], torch.int64)
-            )
-            end = ops.index_expr(inputs_ranges[i][1], torch.int64)
+        if n <= 3:
+            # Linear chain for small input counts (depth <= 2)
+            masks = []
+            masked_loads = []
+            for i in range(n):
+                masks.append(_make_mask(idx_dim, i))
+                idx_load = list(idx)
+                idx_load[dim] = Identity(idx_load[dim] - inputs_ranges[i][0])
+                masked_loads.append(
+                    ops.masked(
+                        masks[i],
+                        lambda: inputs_loaders[i](idx_load),
+                        0.0,
+                    ),
+                )
+            next_val = masked_loads[-1]
+            for i in range(n - 2, -1, -1):
+                next_val = ops.where(masks[i], masked_loads[i], next_val)
+            return next_val
 
-            start_cond = ops.ge(idx_dim, start)
-            end_cond = ops.lt(idx_dim, end)
-            if i == 0:
-                mask = end_cond
-            elif i == len(inputs) - 1:
-                mask = start_cond
-            else:
-                mask = ops.and_(start_cond, end_cond)
-
-            masks.append(mask)
-            idx_load = list(idx)
-
-            # if we're concatting [4], [2]
-            # when we index the second tensor for 5 we want to index 5 - 4
-            # Use Identity to prevent expansion of index * stride to keep expression
-            # in same int bitwidth as shape
-            idx_load[dim] = Identity(idx_load[dim] - inputs_ranges[i][0])
-
-            masked_loads.append(
-                ops.masked(
-                    mask,
-                    lambda: inputs_loaders[i](idx_load),
-                    0.0,  # this value should be unused
-                ),
+        # Balanced binary tree for 4+ inputs: O(log N) depth instead of O(N)
+        def binary_select(lo, hi):
+            """Select the correct input via binary search over [lo, hi)."""
+            assert lo < hi
+            if hi - lo == 1:
+                return _make_load(idx, idx_dim, lo)
+            mid = (lo + hi) // 2
+            split = ops.index_expr(inputs_ranges[mid][0], torch.int64)
+            return ops.where(
+                ops.lt(idx_dim, split),
+                binary_select(lo, mid),
+                binary_select(mid, hi),
             )
 
-        next_val = masked_loads[-1]
-        for i in range((len(inputs)) - 2, -1, -1):
-            next_val = ops.where(
-                masks[i],
-                masked_loads[i],
-                next_val,
-            )
-        return next_val
+        return binary_select(0, n)
 
     new_size = list(inputs[0].get_size())
     new_size[dim] = inputs_ranges[-1][-1]
