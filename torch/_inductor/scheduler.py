@@ -338,6 +338,13 @@ class MixOrderReduction:
             if not V.graph.sizevars.guard_or_true(sympy.Ge(nrow, 4096)):
                 return False
 
+            # The contiguous side's reduction dimension (ncol) must be
+            # large enough to benefit from the persistent-reduction kernel
+            # structure.  With ncol < 4, the reduction per row is trivial
+            # and mixing loop orders adds overhead without benefit.
+            if not V.graph.sizevars.guard_or_true(sympy.Ge(ncol, 4)):
+                return False
+
         # Make sure a persistent reduction will be generated
         if any(
             subnode.node.data.reduction_hint  # type: ignore[union-attr]
@@ -2163,7 +2170,13 @@ class FusedSchedulerNode(BaseSchedulerNode):
 class FusedMixOrderReductions(FusedSchedulerNode):
     def __init__(self, node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> None:
         if not MixOrderReduction.is_contiguous_node(node1):
-            assert MixOrderReduction.is_contiguous_node(node2)
+            assert MixOrderReduction.is_contiguous_node(node2), (
+                f"Neither node is contiguous. "
+                f"node1={node1.get_name()} (type={type(node1).__name__}), "
+                f"node2={node2.get_name()} (type={type(node2).__name__}), "
+                f"node1_subnodes={[n.get_name() for n in node1.get_nodes()]}, "
+                f"node2_subnodes={[n.get_name() for n in node2.get_nodes()]}"
+            )
             node1, node2 = node2, node1
 
         self.node1 = node1
@@ -2220,9 +2233,24 @@ class FusedMixOrderReductions(FusedSchedulerNode):
 
     def can_fuse_with(self, other: BaseSchedulerNode):
         if not isinstance(other, FusedMixOrderReductions):
-            return self.sub_node_can_fuse(
-                self.node1, other, (self.node2,)
-            ) or self.sub_node_can_fuse(self.node2, other, (self.node1,))
+            # Cache which sub-node should receive the fusion so that
+            # fuse_with can use the same decision even if loop reorders
+            # or other state changes invalidate re-evaluation.
+            #
+            # self.node1 is always the contiguous side. Fusing `other`
+            # into it is only safe when `other` is also contiguous;
+            # otherwise the resulting fused node would violate the
+            # is_contiguous_node invariant of FusedMixOrderReductions.
+            if (
+                self.sub_node_can_fuse(self.node1, other, (self.node2,))
+                and MixOrderReduction.is_contiguous_node(other)
+            ):
+                self._last_fuse_target = "node1"
+                return True
+            elif self.sub_node_can_fuse(self.node2, other, (self.node1,)):
+                self._last_fuse_target = "node2"
+                return True
+            return False
         else:
             # pass empty tuple for the second since the producer/consumer relationship has
             # already been checked in the first call
@@ -2239,12 +2267,25 @@ class FusedMixOrderReductions(FusedSchedulerNode):
             fused_node2 = backend.fuse(self.node2, other.node2)
             return FusedMixOrderReductions(fused_node1, fused_node2)
         else:
-            if self.sub_node_can_fuse(self.node1, other, (self.node2,)):
+            # Use the cached decision from can_fuse_with. The decision is
+            # stored as _last_fuse_target by can_fuse_with and consumed
+            # here to avoid TOCTOU issues from state changes (e.g. loop
+            # reorders) between can_fuse_with and fuse_with.
+            target = getattr(self, "_last_fuse_target", None)
+            if target == "node1":
                 fused_node = backend.fuse(self.node1, other)
                 return FusedMixOrderReductions(fused_node, self.node2)
-            else:
+            elif target == "node2":
                 fused_node = backend.fuse(self.node2, other)
                 return FusedMixOrderReductions(self.node1, fused_node)
+            else:
+                # Fallback: re-check at call time
+                if self.sub_node_can_fuse(self.node1, other, (self.node2,)):
+                    fused_node = backend.fuse(self.node1, other)
+                    return FusedMixOrderReductions(fused_node, self.node2)
+                else:
+                    fused_node = backend.fuse(self.node2, other)
+                    return FusedMixOrderReductions(self.node1, fused_node)
 
 
 class ForeachKernelSchedulerNode(FusedSchedulerNode):
@@ -4670,8 +4711,12 @@ class Scheduler:
                 claimed.add(node1)
                 claimed.add(node2)
 
-        # Apply all collected independent fusions.
+        # Apply collected fusions. Re-check for cycles because earlier
+        # fusions in this batch may introduce dependencies that weren't
+        # visible when the pair was originally validated (TOCTOU).
         for node1, node2 in deferred_fusions:
+            if self.will_fusion_create_cycle(node1, node2):
+                continue
             self.fuse_two_nodes(node1, node2, fused_nodes)
 
     def _finish_pending_fusions(
@@ -5118,10 +5163,10 @@ class Scheduler:
                 if node.max_order < merged_min:
                     return False
                 visited.add(node)
-                if node.get_operation_names().issubset(combined_ancestors):
-                    return False
                 if not combined_names.isdisjoint(node.ancestors):
                     return True
+                if node.get_operation_names().issubset(combined_ancestors):
+                    return False
                 new_fused = {
                     self.name_to_fused_node[n]
                     for n in node.ancestors - combined_ancestors
@@ -5658,6 +5703,14 @@ class Scheduler:
         ):
             return
         if node1.is_template() or node2.is_template():
+            return
+        # FusedMixOrderReductions manages its own loop orders for the
+        # inner/outer reduction pair.  Reordering the other node's loops
+        # here can break the is_contiguous_node invariant required by the
+        # mix-order codegen path.
+        if isinstance(node1, FusedMixOrderReductions) or isinstance(
+            node2, FusedMixOrderReductions
+        ):
             return
 
         node1_buffer_names = node1.read_writes.buffer_names()

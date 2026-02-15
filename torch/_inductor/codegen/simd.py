@@ -1377,8 +1377,38 @@ class SIMDScheduling(BaseScheduling):
             # Fast rejection: if concrete int hints differ, the SymPy
             # Exprs definitely differ.  Also check the reversed pair to
             # avoid skipping MixOrderReduction (which swaps numel/rnumel).
-            hint1 = node1._group_hint
-            hint2 = node2._group_hint
+            #
+            # For split reductions, the group hints reflect split sizes
+            # rather than the original ranges.  Use the original ranges
+            # (via get_numel_rnumel) so the fast-path comparison is valid.
+            from torch._inductor.scheduler import MixOrderReduction
+
+            is_split1 = MixOrderReduction.is_split_reduction(node1)
+            is_split2 = MixOrderReduction.is_split_reduction(node2)
+
+            if is_split1 or is_split2:
+
+                def _original_hint(
+                    node: "BaseSchedulerNode", is_split: bool
+                ) -> Optional[tuple[int, ...]]:
+                    if not is_split:
+                        return node._group_hint
+                    try:
+                        numel_sym, rnumel_sym = MixOrderReduction.get_numel_rnumel(
+                            node
+                        )
+                        n = V.graph.sizevars.size_hint(numel_sym, fallback=-1)
+                        r = V.graph.sizevars.size_hint(rnumel_sym, fallback=-1)
+                        return (n, r)
+                    except Exception:
+                        return None
+
+                hint1 = _original_hint(node1, is_split1)
+                hint2 = _original_hint(node2, is_split2)
+            else:
+                hint1 = node1._group_hint
+                hint2 = node2._group_hint
+
             if (
                 hint1 is not None
                 and hint2 is not None
