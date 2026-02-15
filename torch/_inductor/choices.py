@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import logging
 import typing
 from typing import Any, Optional, TYPE_CHECKING, Union
 
@@ -17,7 +18,12 @@ from .kernel_inputs import KernelInputs  # noqa: TC001
 from .kernel_template_choice import make_ktc_generator
 from .metrics import get_metric_table, is_metric_table_enabled
 from .runtime.hints import DeviceProperties, ReductionHint
-from .scheduler import BaseSchedulerNode, Scheduler, WhyNoFuse
+from .scheduler import (
+    BaseSchedulerNode,
+    Scheduler,
+    WhyNoFuse,
+    fusion_log,
+)
 from .select_algorithm import ExternKernelChoice
 from .template_heuristics import get_template_heuristic
 from .template_heuristics.triton import (
@@ -53,33 +59,31 @@ class Sortable(typing.Protocol):
     def __lt__(self, other: typing.Self) -> bool: ...
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(slots=True)
 class FusionScore:
     template_score: int
     node_type_score: bool
     memory_score: int
     proximity_score: int
 
-    def __lt__(self, other):
+    def __lt__(self, other: FusionScore) -> bool:
         """
         node_type_score has higher priority than memory_score unless
         the memory_score differs too much
         """
-        threshold = 16
         if self.template_score != other.template_score:
             return self.template_score < other.template_score
 
-        if (
-            max(self.memory_score, other.memory_score)
-            > min(self.memory_score, other.memory_score) * threshold
-        ):
-            return self.memory_score < other.memory_score
+        sm = self.memory_score
+        om = other.memory_score
+        if sm > om * 16 or om > sm * 16:
+            return sm < om
 
-        return (self.node_type_score, self.memory_score, self.proximity_score) < (
-            other.node_type_score,
-            other.memory_score,
-            other.proximity_score,
-        )
+        if self.node_type_score != other.node_type_score:
+            return self.node_type_score < other.node_type_score
+        if sm != om:
+            return sm < om
+        return self.proximity_score < other.proximity_score
 
 
 class InductorChoices:
@@ -549,9 +553,11 @@ class InductorChoices:
                         }
                     )
 
-                    WhyNoFuse(node1, node2)("no shared data due to indexing mismatch")
+                    if fusion_log.isEnabledFor(logging.DEBUG):
+                        WhyNoFuse(node1, node2)("no shared data due to indexing mismatch")
                     return False
-            WhyNoFuse(node1, node2)("no shared data")
+            if fusion_log.isEnabledFor(logging.DEBUG):
+                WhyNoFuse(node1, node2)("no shared data")
             return False  # heuristic not needed for correctness
 
         if (
@@ -559,11 +565,13 @@ class InductorChoices:
             and not node2.is_foreach()
             and len(node1.get_nodes()) + len(node2.get_nodes()) > config.max_fusion_size
         ):
-            WhyNoFuse(node1, node2)("exceeds max fusion")
+            if fusion_log.isEnabledFor(logging.DEBUG):
+                WhyNoFuse(node1, node2)("exceeds max fusion")
             return False  # heuristic not needed for correctness
 
         if scheduler.can_fusion_increase_peak_memory(node1, node2, shared_data_score):
-            WhyNoFuse(node1, node2)("Fusion will increase peak memory")
+            if fusion_log.isEnabledFor(logging.DEBUG):
+                WhyNoFuse(node1, node2)("Fusion will increase peak memory")
             return False
 
         if (
@@ -574,7 +582,8 @@ class InductorChoices:
                 config.max_fusion_unique_io_buffers,
             )
         ):
-            WhyNoFuse(node1, node2)("fusion_prevent_too_many_reads_and_writes")
+            if fusion_log.isEnabledFor(logging.DEBUG):
+                WhyNoFuse(node1, node2)("fusion_prevent_too_many_reads_and_writes")
             return False
 
         return True
@@ -602,12 +611,20 @@ class InductorChoices:
             # distance.
             return True
         if shared_data_score < config.score_fusion_memory_threshold:
-            WhyNoFuse(node1, node2)("score_fusion_memory_threshold")
+            if fusion_log.isEnabledFor(logging.DEBUG):
+                WhyNoFuse(node1, node2)("score_fusion_memory_threshold")
             return False
-        if scheduler.are_long_distant_nodes(node1, node2):
-            WhyNoFuse(node1, node2)(
-                "Nodes are too far away. Fusing them may increase peak memory."
-            )
+        # Inline are_long_distant_nodes: proximity check is just integer
+        # arithmetic, avoiding method-call overhead on the hot path.
+        proximity = max(
+            abs(node1.min_order - node2.max_order),
+            abs(node2.min_order - node1.max_order),
+        )
+        if proximity > 64:
+            if fusion_log.isEnabledFor(logging.DEBUG):
+                WhyNoFuse(node1, node2)(
+                    "Nodes are too far away. Fusing them may increase peak memory."
+                )
             return False
         return True
 
@@ -628,12 +645,7 @@ class InductorChoices:
         - Fusions closer together in original graph order
         """
 
-        memory_score, is_mix_order_reduction = typing.cast(
-            tuple[int, bool],
-            scheduler.score_fusion_memory(
-                node1, node2, return_is_mix_order_reduction=True
-            ),
-        )
+        memory_score: int = scheduler.score_fusion_memory(node1, node2)  # type: ignore[assignment]
         proximity_score = -max(
             abs(node1.min_order - node2.max_order),
             abs(node2.min_order - node1.max_order),
