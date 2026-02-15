@@ -87,7 +87,6 @@ foreach_map_copy = foreach_map_wrapper(aten.copy)
 # More general functions
 foreach_map_add_fn = foreach_map_wrapper(add_op)
 foreach_map_add_inplace = foreach_map_wrapper(add_inplace_op)
-foreach_map_recipaddmul = foreach_map_wrapper(addrecip_op)
 foreach_map_addcmul = foreach_map_wrapper(addcmul_op)
 foreach_map_recipaddmul = foreach_map_wrapper(recipaddmul_op)
 
@@ -1016,8 +1015,10 @@ class ForeachTests(TestCase):
             outs = op(xs, ys)
             return outs[0].sum() + outs[1].sum() + outs[2].sum()
 
+        original_op = op.original_op
+
         def ref_fn(xs, ys):
-            outs = foreach_map_fn(torch.add, xs, ys)
+            outs = foreach_map_fn(original_op, xs, ys)
             return outs[0].sum() + outs[1].sum() + outs[2].sum()
 
         ref_inps = (
@@ -1044,7 +1045,7 @@ class ForeachTests(TestCase):
         _, (_, _) = run_fw_bw_and_get_code(lambda: torch.compile(fn)(*inps))
 
         for ref, act in zip(tree_flatten(ref_inps)[0], tree_flatten(inps)[0]):
-            torch.allclose(ref.grad, act.grad)
+            self.assertTrue(torch.allclose(ref.grad, act.grad))
 
         self.assertEqual(torch._inductor.metrics.generated_kernel_count, 5)
 
@@ -1339,7 +1340,7 @@ class ForeachTests(TestCase):
         _, (_, _) = run_fw_bw_and_get_code(lambda: torch.compile(fn)(inp))
 
         for ref, act in zip(ref_inp, inp):
-            torch.allclose(ref.grad, act.grad)
+            self.assertTrue(torch.allclose(ref.grad, act.grad))
 
         self.assertEqual(torch._inductor.metrics.generated_kernel_count, 5)
 

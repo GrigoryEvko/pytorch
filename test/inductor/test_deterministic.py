@@ -39,7 +39,7 @@ class DeterministicTest(TestCase):
         self._exit_stack.close()
         super().tearDown()
 
-    def test_use_deterministic_algorithsm(self):
+    def test_use_deterministic_algorithms(self):
         old_val = torch.are_deterministic_algorithms_enabled()
         try:
             for new_val in [True, False, True]:
