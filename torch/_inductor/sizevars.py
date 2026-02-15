@@ -119,7 +119,9 @@ class SizeVarAllocator:
             return self.replacements.get(expr, expr)
         if not expr.free_symbols & self.replacements.keys():
             return expr
-        return fast_xreplace(expr, self.replacements)
+        # Go directly to expand+xreplace — fast_xreplace/fast_expand add
+        # redundant isinstance checks (~2us overhead) that simplify() already handles.
+        return sympy.expand(expr).xreplace(self.replacements)
 
     def make_simplify_with_ranges_cache(self) -> Callable[[Expr, VarRanges], Expr]:
         """
@@ -395,6 +397,10 @@ class SizeVarAllocator:
             right, (int, sympy.Integer)
         ):
             return int(left) == int(right)
+        # Structural equality (~0.3us) catches normalized-equivalent exprs
+        # (e.g. s0+s1 vs s1+s0) without constructing sympy.Eq (~11us)
+        if left == right:
+            return True
         return self.statically_known_true(sympy.Eq(left, right))  # type: ignore[arg-type]
 
     def statically_known_list_equals(
@@ -425,6 +431,8 @@ class SizeVarAllocator:
             right, (int, sympy.Integer)
         ):
             return int(left) <= int(right)
+        if left == right:
+            return True
         return self.statically_known_true(left <= right)
 
     def statically_known_geq(self, left: Expr, right: Union[Expr, int]) -> bool:
@@ -445,6 +453,8 @@ class SizeVarAllocator:
             right, (int, sympy.Integer)
         ):
             return int(left) >= int(right)
+        if left == right:
+            return True
         return self.statically_known_true(left >= right)
 
     def statically_known_lt(self, left: Expr, right: Union[Expr, int]) -> bool:
@@ -465,6 +475,8 @@ class SizeVarAllocator:
             right, (int, sympy.Integer)
         ):
             return int(left) < int(right)
+        if left == right:
+            return False
         return self.statically_known_true(left < right)
 
     def statically_known_gt(self, left: Expr, right: Union[Expr, int]) -> bool:
@@ -485,6 +497,8 @@ class SizeVarAllocator:
             right, (int, sympy.Integer)
         ):
             return int(left) > int(right)
+        if left == right:
+            return False
         return self.statically_known_true(left > right)
 
     def statically_known_multiple_of(
