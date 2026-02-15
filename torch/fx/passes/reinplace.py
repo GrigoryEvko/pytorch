@@ -1,5 +1,6 @@
 # mypy: allow-untyped-defs
 import _operator
+import functools
 import itertools
 from collections import defaultdict
 from collections.abc import Callable
@@ -24,6 +25,7 @@ class _ViewType(Enum):
     MultiOutputView = 2
 
 
+@functools.lru_cache(maxsize=None)
 def _is_view_op(tgt):
     if tgt is not None and isinstance(tgt, torch._ops.OpOverload):
         schema = tgt._schema
@@ -35,6 +37,7 @@ def _is_view_op(tgt):
             )
 
 
+@functools.lru_cache(maxsize=None)
 def _get_view_type(tgt) -> _ViewType:
     if tgt is not None and isinstance(tgt, torch._ops.OpOverload):
         schema = tgt._schema
