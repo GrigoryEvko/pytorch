@@ -4826,7 +4826,10 @@ class Scheduler:
         return cycle
 
     def can_fusion_increase_peak_memory(
-        self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+        self,
+        node1: BaseSchedulerNode,
+        node2: BaseSchedulerNode,
+        bw_saving: Optional[int] = None,
     ) -> bool:
         """
         Return true if fusing the two nodes can potentially increasing peak memory.
@@ -4875,7 +4878,8 @@ class Scheduler:
                 # not an integer. Fallback is to fuse
                 return False
 
-        bw_saving = self.score_fusion_memory(node1, node2)
+        if bw_saving is None:
+            bw_saving = self.score_fusion_memory(node1, node2)
 
         # The factor 32 here is quite arbitrary.
         if V.graph.sizevars.statically_known_gt(memory_overhead, 32 * bw_saving):
