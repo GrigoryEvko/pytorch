@@ -432,6 +432,19 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
             if override_persistent_reduction is not None
             else self.should_use_persistent_reduction()
         )
+        if (
+            self.persistent_reduction
+            and not config.triton.persistent_reductions
+            and override_persistent_reduction is not True
+        ):
+            # This should never happen: should_use_persistent_reduction()
+            # checks the config.  Log if it does for easier debugging.
+            log.warning(
+                "persistent_reduction is True despite config being False "
+                "(override=%s)",
+                override_persistent_reduction,
+            )
+            self.persistent_reduction = False
         self.mix_order_reduction: bool = mix_order_reduction
         self.no_x_dim = self.want_no_x_dim()
         self.code_hash: Optional[str] = None
@@ -790,7 +803,10 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
                     if not sv.statically_known_multiple_of(
                         size, remaining[current_group] * remaining[current_group + 1]
                     ):
-                        raise CantSplit
+                        raise CantSplit(
+                            size,
+                            remaining[current_group] * remaining[current_group + 1],
+                        )
 
                     size1 = remaining[current_group]
                     size2 = remaining[current_group + 1]

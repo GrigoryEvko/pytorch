@@ -6334,6 +6334,21 @@ class TritonScheduling(SIMDScheduling):
             assert not kernel_kwargs.get("override_persistent_reduction")
             kernel_kwargs["override_persistent_reduction"] = False
 
+        # When persistent_reductions is explicitly disabled, prevent persistent
+        # reduction even if an override was set -- unless the kernel requires it
+        # for correctness (sort ops, mix_order_reduction).
+        if (
+            not config.triton.persistent_reductions
+            and kernel_kwargs.get("override_persistent_reduction") is True
+            and not kernel_features.contains_op("sort")
+            and not kernel_kwargs.get("mix_order_reduction")
+        ):
+            log.warning(
+                "override_persistent_reduction=True ignored because "
+                "config.triton.persistent_reductions is False"
+            )
+            kernel_kwargs["override_persistent_reduction"] = False
+
         kernel_kwargs = V.choices.triton_kernel_kwargs(
             kernel_type, kernel_features, kernel_args, kernel_kwargs
         )
