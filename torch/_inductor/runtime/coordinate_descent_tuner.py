@@ -542,7 +542,7 @@ class CoordescTuner:
                         log.debug(
                             msg,
                             self.name,
-                            old_best_timing / best_timing,
+                            old_best_timing / best_timing if best_timing > 0 else float("inf"),
                         )
                         # Multi-field combo improved: re-check all fields
                         # next round since we don't know which contributed.
@@ -577,7 +577,7 @@ class CoordescTuner:
             baseline_timing,
             best_config,
             best_timing,
-            baseline_timing / best_timing,
+            baseline_timing / best_timing if best_timing > 0 else float("inf"),
         )
 
         # (5) Update the kernel similarity cache with the best result.
@@ -586,7 +586,7 @@ class CoordescTuner:
             # Remove the oldest quarter to amortize eviction cost.
             for k in list(itertools.islice(_tuning_result_cache, _TUNING_RESULT_CACHE_MAX // 4)):
                 del _tuning_result_cache[k]
-        _tuning_result_cache[cache_key] = best_config
+        _tuning_result_cache[cache_key] = copy.deepcopy(best_config)
 
         return best_config
 

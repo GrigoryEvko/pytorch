@@ -23,7 +23,6 @@ from torch.utils._sympy.symbol import symbol_is_type, SymT
 from torch.utils._sympy.value_ranges import bound_sympy, IntInfinity, ValueRanges
 
 from . import config
-from ._expr_fast import fast_xreplace
 from .runtime.runtime_utils import is_power_of_2
 from .utils import (
     has_free_symbols,
@@ -41,7 +40,6 @@ log = logging.getLogger(__name__)
 _WILD_BASE = sympy.Wild("base", integer=True)
 _WILD_DIVISOR = sympy.Wild("divisor", integer=True)
 _WILD_MODULUS = sympy.Wild("modulus", integer=True)
-_WILD_MODULUS2 = sympy.Wild("modulus2", integer=True)
 _WILD_SCALE = sympy.Wild("scale", exclude=[0], integer=True)
 
 
@@ -119,8 +117,8 @@ class SizeVarAllocator:
             return self.replacements.get(expr, expr)
         if not expr.free_symbols & self.replacements.keys():
             return expr
-        # Go directly to expand+xreplace — fast_xreplace/fast_expand add
-        # redundant isinstance checks (~2us overhead) that simplify() already handles.
+        # Go directly to expand+xreplace — the fast paths above already handle
+        # the common cases where expand/xreplace would be pure overhead.
         return sympy.expand(expr).xreplace(self.replacements)
 
     def make_simplify_with_ranges_cache(self) -> Callable[[Expr, VarRanges], Expr]:
@@ -151,14 +149,14 @@ class SizeVarAllocator:
         self._simplify_with_ranges() can be expensive, cache its results
         """
         cache: dict[tuple[Any, ...], Any] = {}
-        replacement_count = len(self.replacements)
+        prior_version = self.shape_env._version_counter
 
         def simplify_loops(index_vars, sizes, index_formulas):
-            nonlocal replacement_count
-            if replacement_count != len(self.replacements):
+            nonlocal prior_version
+            if prior_version != self.shape_env._version_counter:
                 # new replacements invalidates cached results
                 cache.clear()
-                replacement_count = len(self.replacements)
+                prior_version = self.shape_env._version_counter
             key = (*index_vars, *sizes, *index_formulas)
             result = cache.get(key)
             if result is None:

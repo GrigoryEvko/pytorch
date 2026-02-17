@@ -2237,9 +2237,9 @@ class FusedMixOrderReductions(FusedSchedulerNode):
 
     def can_fuse_with(self, other: BaseSchedulerNode):
         if not isinstance(other, FusedMixOrderReductions):
-            # Cache which sub-node should receive the fusion so that
-            # fuse_with can use the same decision even if loop reorders
-            # or other state changes invalidate re-evaluation.
+            # Cache which sub-node should receive the fusion, keyed by
+            # partner identity so concurrent can_fuse_with calls for
+            # different partners don't overwrite each other's decisions.
             #
             # self.node1 is always the contiguous side. Fusing `other`
             # into it is only safe when `other` is also contiguous;
@@ -2249,10 +2249,14 @@ class FusedMixOrderReductions(FusedSchedulerNode):
                 self.sub_node_can_fuse(self.node1, other, (self.node2,))
                 and MixOrderReduction.is_contiguous_node(other)
             ):
-                self._last_fuse_target = "node1"
+                if not hasattr(self, "_fuse_target_cache"):
+                    self._fuse_target_cache: dict[int, str] = {}
+                self._fuse_target_cache[id(other)] = "node1"
                 return True
             elif self.sub_node_can_fuse(self.node2, other, (self.node1,)):
-                self._last_fuse_target = "node2"
+                if not hasattr(self, "_fuse_target_cache"):
+                    self._fuse_target_cache = {}
+                self._fuse_target_cache[id(other)] = "node2"
                 return True
             return False
         else:
@@ -2271,11 +2275,10 @@ class FusedMixOrderReductions(FusedSchedulerNode):
             fused_node2 = backend.fuse(self.node2, other.node2)
             return FusedMixOrderReductions(fused_node1, fused_node2)
         else:
-            # Use the cached decision from can_fuse_with. The decision is
-            # stored as _last_fuse_target by can_fuse_with and consumed
-            # here to avoid TOCTOU issues from state changes (e.g. loop
-            # reorders) between can_fuse_with and fuse_with.
-            target = getattr(self, "_last_fuse_target", None)
+            # Use the cached decision from can_fuse_with, keyed by partner
+            # identity so multiple partners don't clobber each other.
+            cache = getattr(self, "_fuse_target_cache", {})
+            target = cache.get(id(other))
             if target == "node1":
                 fused_node = backend.fuse(self.node1, other)
                 return FusedMixOrderReductions(fused_node, self.node2)
@@ -2283,8 +2286,12 @@ class FusedMixOrderReductions(FusedSchedulerNode):
                 fused_node = backend.fuse(self.node2, other)
                 return FusedMixOrderReductions(self.node1, fused_node)
             else:
-                # Fallback: re-check at call time
-                if self.sub_node_can_fuse(self.node1, other, (self.node2,)):
+                # Fallback: re-check at call time. Must also verify the
+                # contiguity invariant before fusing into node1.
+                if (
+                    self.sub_node_can_fuse(self.node1, other, (self.node2,))
+                    and MixOrderReduction.is_contiguous_node(other)
+                ):
                     fused_node = backend.fuse(self.node1, other)
                     return FusedMixOrderReductions(fused_node, self.node2)
                 else:
@@ -4931,6 +4938,12 @@ class Scheduler:
                 )
                 nodes = sorted(fused_nodes, key=lambda x: x.min_order)
                 self._score_fusion_memory_cache.clear()
+                # Clear per-backend tiling caches so the quadratic phase
+                # doesn't find stale entries keyed by id() of now-fused nodes.
+                for backend in self.backends.values():
+                    tc = getattr(backend, "_tiling_cache", None)
+                    if tc is not None:
+                        tc.clear()
         if fusion_log.isEnabledFor(logging.DEBUG):
             fusion_log.debug("fuse_nodes_once, candidates:")
             for node in fused_nodes:
@@ -5391,9 +5404,11 @@ class Scheduler:
             larger_nodes = lhs_dep_nodes
 
         memory_overhead = 0
+        seen_keys: set[Any] = set()
         for buf in larger_nodes:
             key = buffer_reuse_key(buf)
-            if key in smaller_keys:
+            if key in smaller_keys and key not in seen_keys:
+                seen_keys.add(key)
                 try:
                     memory_overhead += int(key[2])
                 except ValueError:

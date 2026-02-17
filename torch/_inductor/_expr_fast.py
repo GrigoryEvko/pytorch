@@ -69,9 +69,13 @@ def try_evaluate_int(expr) -> Optional[int]:
         if a is not None and b is not None and b != 0:
             return -(-a // b)
         return None
-    if isinstance(expr, Identity):
-        return try_evaluate_int(expr.args[0])
-    # Symbol or anything else we can't evaluate
+    # Identity wraps an expression to prevent expansion.  Do NOT unwrap it
+    # here — the caller (fast_expand) is responsible for deciding whether to
+    # preserve or strip the Identity wrapper.  Returning a concrete int would
+    # cause fast_expand to emit a bare Integer, silently discarding the
+    # Identity semantics.
+    #
+    # Symbol, Identity, or anything else we can't evaluate
     return None
 
 
@@ -90,8 +94,12 @@ def fast_expand(expr):
     v = try_evaluate_int(expr)
     if v is not None:
         return sympy.Integer(v)
+    # Identity deliberately prevents expansion (e.g. to preserve int bitwidth
+    # in generated code — see lowering.py).  sympy.expand() preserves the
+    # Identity wrapper, so we must do the same: expand the inner expression
+    # but re-wrap it.
     if isinstance(expr, Identity):
-        return fast_expand(expr.args[0])
+        return Identity(fast_expand(expr.args[0]))
     return sympy.expand(expr)
 
 

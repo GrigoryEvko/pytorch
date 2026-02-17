@@ -596,7 +596,10 @@ def broadcast_symbolic_shapes(a, b):
             output.append(y)
         else:
             V.graph.sizevars.check_equals(x, y)
-            if len(y.free_symbols) < len(x.free_symbols):
+            # x, y may be plain Python ints (no .free_symbols attribute)
+            y_fs = getattr(y, "free_symbols", ())
+            x_fs = getattr(x, "free_symbols", ())
+            if len(y_fs) < len(x_fs):
                 output.append(y)  # prefer shorter formula
             else:
                 output.append(x)
@@ -1564,19 +1567,8 @@ def pointwise_cat(inputs, dim=0):
 
         if n <= 3:
             # Linear chain for small input counts (depth <= 2)
-            masks = []
-            masked_loads = []
-            for i in range(n):
-                masks.append(_make_mask(idx_dim, i))
-                idx_load = list(idx)
-                idx_load[dim] = Identity(idx_load[dim] - inputs_ranges[i][0])
-                masked_loads.append(
-                    ops.masked(
-                        masks[i],
-                        lambda: inputs_loaders[i](idx_load),
-                        0.0,
-                    ),
-                )
+            masks = [_make_mask(idx_dim, i) for i in range(n)]
+            masked_loads = [_make_load(idx, idx_dim, i) for i in range(n)]
             next_val = masked_loads[-1]
             for i in range(n - 2, -1, -1):
                 next_val = ops.where(masks[i], masked_loads[i], next_val)

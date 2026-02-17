@@ -2407,6 +2407,8 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
         if isinstance(index, (list, tuple)):
             return [self.rename_indexing(x) for x in index]
         index = V.graph.sizevars.simplify(index)
+        if isinstance(index, (int, float)):
+            return sympy.Integer(index) if isinstance(index, int) else sympy.Float(index)
         sorted_symbols = sorted(index.free_symbols, key=lambda s: s.name)
         replacements = {
             x: self.args.size(x)
