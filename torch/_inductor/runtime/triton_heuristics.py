@@ -523,8 +523,23 @@ class CachingAutotuner(KernelInterface):
             except (OutOfResources, PTXASError) as e:
                 exc = e
         if len(compile_results) == 0:
+            device_props = self.triton_meta.get("device")
+            shmem_info = ""
+            if device_props is not None:
+                shmem_limit = getattr(
+                    device_props, "shared_memory_per_block_optin", None
+                )
+                if shmem_limit is not None:
+                    shmem_info = (
+                        f" Device shared memory limit: {shmem_limit} bytes "
+                        f"({shmem_limit // 1024}KB)."
+                    )
             raise NoTritonConfigsError(
-                f"No valid triton configs. {type(exc).__name__}: {exc}"
+                f"No valid triton configs: all {len(self.configs)} configurations "
+                f"exceeded hardware resource limits. "
+                f"{type(exc).__name__}: {exc}.{shmem_info} "
+                f"If this is a shared memory issue, try setting "
+                f"torch._inductor.config.triton.persistent_reductions = False"
             )
         self.compile_results = compile_results
         self.configs = None
@@ -661,7 +676,24 @@ class CachingAutotuner(KernelInterface):
                 except (OutOfResources, PTXASError, torch.cuda.OutOfMemoryError) as e:
                     exc = e
         if len(launchers) == 0:
-            raise RuntimeError(f"No valid triton configs. {type(exc).__name__}: {exc}")
+            device_props = self.triton_meta.get("device")
+            shmem_info = ""
+            if device_props is not None:
+                shmem_limit = getattr(
+                    device_props, "shared_memory_per_block_optin", None
+                )
+                if shmem_limit is not None:
+                    shmem_info = (
+                        f" Device shared memory limit: {shmem_limit} bytes "
+                        f"({shmem_limit // 1024}KB)."
+                    )
+            raise RuntimeError(
+                f"No valid triton configs: all {len(self.compile_results)} "
+                f"autotuning configurations exceeded hardware resource limits. "
+                f"{type(exc).__name__}: {exc}.{shmem_info} "
+                f"If this is a shared memory issue, try setting "
+                f"torch._inductor.config.triton.persistent_reductions = False"
+            )
         self.launchers = launchers
 
     def prepare_for_pickle(self) -> tuple[Any, Any, Any, Any, Any, Any]:
@@ -3583,6 +3615,18 @@ def _persistent_reduction_configs(
     rnumel = get_total_reduction_numel(size_hints)
 
     MAX_PERSISTENT_BLOCK_NUMEL = 4096
+
+    # On devices with limited shared memory, reduce the maximum block numel to
+    # avoid generating configs that exceed the hardware shared memory limit.
+    # Calibrated against Blackwell sm_120 (99KB) vs Hopper (228KB) / Ampere (164KB).
+    device_props = triton_meta.get("device")
+    if device_props is not None:
+        shmem_limit = getattr(device_props, "shared_memory_per_block_optin", None)
+        if shmem_limit is not None and shmem_limit < 131072:  # < 128KB
+            # Scale block numel proportionally to available shared memory.
+            # Reference: Hopper (228KB) handles 4096 block numel fine.
+            scale = shmem_limit / 232448  # ratio vs Hopper's shared memory
+            MAX_PERSISTENT_BLOCK_NUMEL = max(256, int(MAX_PERSISTENT_BLOCK_NUMEL * scale))
 
     if triton_meta.get("native_matmul"):
         if len(size_hints) == 3:

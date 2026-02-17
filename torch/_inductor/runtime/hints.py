@@ -137,6 +137,7 @@ class DeviceProperties(typing.NamedTuple):
     max_threads_per_multi_processor: int | None = None
     max_threads_per_block: int | None = None
     warp_size: int | None = None
+    shared_memory_per_block_optin: int | None = None
 
     @classmethod
     @functools.cache
@@ -172,6 +173,9 @@ class DeviceProperties(typing.NamedTuple):
             ),
             max_threads_per_block=getattr(props, "max_threads_per_block", 1024),
             warp_size=getattr(props, "warp_size", 32 if device_type != "cpu" else None),
+            shared_memory_per_block_optin=getattr(
+                props, "shared_memory_per_block_optin", None
+            ),
         )
 
 

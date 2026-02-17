@@ -417,6 +417,26 @@ class InductorChoices:
         if config.triton.multi_kernel:
             threshold *= 16
 
+        # On devices with limited shared memory (e.g. Blackwell sm_120 has 99KB vs
+        # Hopper's 228KB), persistent reductions with many fused operations can exceed
+        # the hardware shared memory limit. Scale down the threshold based on the
+        # number of fused nodes and available shared memory.
+        device = V.graph.get_current_device_or_throw()
+        if device.type in ("cuda", "hip"):
+            props = DeviceProperties.create(device)
+            shmem_limit = props.shared_memory_per_block_optin
+            if shmem_limit is not None and shmem_limit < 131072:  # < 128KB
+                num_fused_nodes = len(tuple(features.scheduler_nodes()))
+                # Each fused node contributes ~64-128 bytes per reduction element to
+                # shared memory (inputs, outputs, intermediates). Use a conservative
+                # estimate of 96 bytes/node/element as calibrated against the Blackwell
+                # crash case (5 nodes * 256 reduction_numel = 114KB actual).
+                shmem_bytes_per_element = 96
+                estimated_shmem = num_fused_nodes * shmem_bytes_per_element
+                # Compute the maximum reduction_numel that fits in shared memory
+                shmem_threshold = shmem_limit // max(estimated_shmem, 1)
+                threshold = min(threshold, shmem_threshold)
+
         return V.graph.sizevars.statically_known_leq(
             features.reduction_numel, threshold
         )  # type: ignore[arg-types]
